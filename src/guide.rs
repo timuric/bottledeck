@@ -30,6 +30,8 @@ pub enum SkillTarget {
     Claude,
     /// Codex: $CODEX_HOME or ~/.codex
     Codex,
+    /// Antigravity: $ANTIGRAVITY_CONFIG_DIR or ~/.gemini/config
+    Antigravity,
 }
 
 fn env_dir(var: &str) -> Option<PathBuf> {
@@ -46,6 +48,17 @@ pub fn codex_home_dir() -> PathBuf {
     env_dir("CODEX_HOME").unwrap_or_else(|| home_dir().join(".codex"))
 }
 
+pub fn antigravity_config_dir() -> PathBuf {
+    env_dir("ANTIGRAVITY_CONFIG_DIR").unwrap_or_else(|| home_dir().join(".gemini").join("config"))
+}
+
+fn has_antigravity_install() -> bool {
+    antigravity_config_dir().is_dir()
+        || home_dir().join(".gemini").join("antigravity-cli").is_dir()
+        || home_dir().join(".gemini").join("antigravity").is_dir()
+        || home_dir().join(".gemini").join("antigravity-ide").is_dir()
+}
+
 fn skill_path(config_dir: &Path) -> PathBuf {
     config_dir.join("skills").join(SKILL_NAME).join("SKILL.md")
 }
@@ -55,6 +68,7 @@ pub fn skill_locations() -> Vec<(&'static str, PathBuf)> {
     vec![
         ("claude-code", skill_path(&claude_config_dir())),
         ("codex", skill_path(&codex_home_dir())),
+        ("antigravity", skill_path(&antigravity_config_dir())),
     ]
 }
 
@@ -62,9 +76,11 @@ pub fn skill_locations() -> Vec<(&'static str, PathBuf)> {
 pub fn install_paths(target: SkillTarget) -> Vec<(&'static str, PathBuf)> {
     let claude = ("claude-code", skill_path(&claude_config_dir()));
     let codex = ("codex", skill_path(&codex_home_dir()));
+    let antigravity = ("antigravity", skill_path(&antigravity_config_dir()));
     match target {
         SkillTarget::Claude => vec![claude],
         SkillTarget::Codex => vec![codex],
+        SkillTarget::Antigravity => vec![antigravity],
         SkillTarget::All => {
             let mut out = Vec::new();
             if claude_config_dir().is_dir() {
@@ -72,6 +88,9 @@ pub fn install_paths(target: SkillTarget) -> Vec<(&'static str, PathBuf)> {
             }
             if codex_home_dir().is_dir() {
                 out.push(codex);
+            }
+            if has_antigravity_install() {
+                out.push(antigravity);
             }
             if out.is_empty() {
                 out.push(("claude-code", skill_path(&claude_config_dir())));

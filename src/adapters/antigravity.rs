@@ -1,8 +1,8 @@
 use crate::adapters::{
     ParsedFile, SpanBuildArgs, build_command_spans, classify_tool_duration, detect_handoff_text,
-    detect_tool_error, detect_truncation, dominant_span_repo, extract_tool_error_preview,
-    is_doc_path, is_edit_tool, make_id, merge_intervals_ms, normalize_target_path,
-    normalize_tool_name, to_epoch_ms, walk_files,
+    detect_tool_error, detect_truncation, dominant_span_repo, extract_raw_output_bytes,
+    extract_tool_error_preview, is_doc_path, is_edit_tool, make_id, merge_intervals_ms,
+    normalize_target_path, normalize_tool_name, to_epoch_ms, walk_files,
 };
 use crate::config::{default_context_window, estimate_tokens_str};
 use crate::db::{FileReadRecord, LlmCallRecord, SessionRecord, ToolCallRecord};
@@ -109,7 +109,7 @@ fn infer_cwd_from_file(p: &str) -> Option<String> {
 fn infer_cwd_from_text(text: &str) -> Option<String> {
     static WS_RE: OnceLock<Regex> = OnceLock::new();
     let re = WS_RE.get_or_init(|| {
-        Regex::new(r#"(/(?:Users|home)/[^/\s'`"\\]+/(?:code|work|\.t3/worktrees)/[^/\s'`"\\,)]+(?:/[^/\s'`"\\,)]+)?)"#)
+        Regex::new(r#"(/(?:Users|home)/[^/\s'`"\\]+/(?:code|work|\.(?:t3|quine)/worktrees)/[^/\s'`"\\,)]+(?:/[^/\s'`"\\,)]+)?)"#)
             .unwrap()
     });
     for caps in re.captures_iter(text) {
@@ -465,13 +465,19 @@ pub fn parse_file(file_path: &Path, resolver: &mut WorkspaceResolver<'_>) -> Res
                     tool_intervals.push((call_ts, call_ts + d));
                 }
 
+                let raw_bytes = if log_compacted {
+                    result_text.len() as i64
+                } else {
+                    extract_raw_output_bytes(&result_text, Some(&source_file))
+                        .unwrap_or(result_text.len() as i64)
+                };
                 let is_truncated = if log_compacted {
                     false
                 } else if name == "read_file" {
                     let lower = result_text.to_ascii_lowercase();
                     lower.contains("truncated at the ") || lower.contains("output was truncated")
                 } else {
-                    detect_truncation(&result_text)
+                    detect_truncation(&result_text) || raw_bytes > result_text.len() as i64
                 };
 
                 if !norm_name.is_empty() {
@@ -494,7 +500,7 @@ pub fn parse_file(file_path: &Path, resolver: &mut WorkspaceResolver<'_>) -> Res
                         is_error,
                         interrupted: false,
                         duration_ms: dur_ms,
-                        output_bytes: result_text.len() as i64,
+                        output_bytes: raw_bytes,
                         output_tokens: out_tokens,
                         is_truncated,
                         error_preview: extract_tool_error_preview(&result_text, is_error),

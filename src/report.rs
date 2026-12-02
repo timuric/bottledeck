@@ -17,22 +17,34 @@ pub fn format_commands_report(
     let mut lines = vec![
         format!("# Commands in `{repo_name}` (sorted by `{sort_by}`, showing {})", cmds.len()),
         String::new(),
-        "| Command Template | Cat | CLI | Runs | Errs | Err% | Piped | Top Pipe | p50 Out | Eff Toks | p50/p95 Wait | Total Wait | Harnesses | Noise |".to_string(),
-        "| :--- | :--- | :---: | ---: | ---: | ---: | ---: | :--- | ---: | ---: | :---: | ---: | :--- | :--- |".to_string(),
+        "| Command Template | Cat | CLI | Runs | Errs | Err% | Trunc | Max Raw | Piped | Top Pipe | p50 Out | Eff Toks | p50/p95 Wait | Total Wait | Harnesses | Noise |".to_string(),
+        "| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: | ---: | :---: | ---: | :--- | :--- |".to_string(),
     ];
     for c in cmds {
         let p_wait = match c.p95_wait_s {
             Some(p95) => format!("{:.1}s/{p95:.1}s", c.p50_wait_s),
             None => format!("{:.1}s/-", c.p50_wait_s),
         };
+        let trunc_cell = if c.truncated_count > 0 {
+            format!("{} ({:.0}%)", c.truncated_count, c.truncated_rate * 100.0)
+        } else {
+            "0".to_string()
+        };
+        let max_raw_cell = if c.max_raw_stdout_bytes >= 1024 {
+            format!("{:.1} KB", c.max_raw_stdout_bytes as f64 / 1024.0)
+        } else {
+            format!("{} B", c.max_raw_stdout_bytes)
+        };
         lines.push(format!(
-            "| `{}` | {} | {} | {} | {} | {:.0}% | {} | {} | {} | {} | {} | {:.1}s | {} | {} |",
+            "| `{}` | {} | {} | {} | {} | {:.0}% | {} | {} | {} | {} | {} | {} | {} | {:.1}s | {} | {} |",
             c.cmd_template,
             c.category,
             if c.is_repo_cli { "yes" } else { "-" },
             c.runs,
             c.error_count,
             c.error_rate * 100.0,
+            trunc_cell,
+            max_raw_cell,
             c.piped_count,
             c.top_pipe_filter.as_deref().unwrap_or("-"),
             format_compact(c.p50_stdout_tokens),
@@ -1126,11 +1138,23 @@ pub fn format_inspect_report(res: &InspectResult, format: &str) -> String {
             s.turn_idx
         ));
         lines.push(format!("- **Command:** `{}`", s.raw_redacted));
+        let raw_suffix = if s.is_truncated && s.raw_stdout_bytes > s.stdout_tokens.saturating_mul(4)
+        {
+            format!(
+                ", truncated, raw {:.1} KB",
+                s.raw_stdout_bytes as f64 / 1024.0
+            )
+        } else if s.is_truncated {
+            ", truncated".to_string()
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "- **Result:** exit={} | stdout={} toks ({}) | wait={}",
+            "- **Result:** exit={} | stdout={} toks ({}{}) | wait={}",
             s.exit_code.map_or("n/a".into(), |c| c.to_string()),
             format_compact(s.stdout_tokens),
             s.noise_kind.as_deref().unwrap_or("clean"),
+            raw_suffix,
             s.duration_ms
                 .map(|d| format!("{:.2}s", d as f64 / 1000.0))
                 .unwrap_or_else(|| "n/a".into())

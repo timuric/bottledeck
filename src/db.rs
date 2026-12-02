@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS command_spans (
   exit_code        INTEGER,
   duration_ms      INTEGER,
   stdout_bytes     INTEGER NOT NULL DEFAULT 0,
+  raw_stdout_bytes INTEGER NOT NULL DEFAULT 0,
   stdout_tokens    INTEGER NOT NULL DEFAULT 0,
   stderr_bytes     INTEGER NOT NULL DEFAULT 0,
   stderr_preview   TEXT,
@@ -263,6 +264,7 @@ pub struct CommandSpanRecord {
     pub exit_code: Option<i64>,
     pub duration_ms: Option<i64>,
     pub stdout_bytes: i64,
+    pub raw_stdout_bytes: i64,
     pub stdout_tokens: i64,
     pub stderr_bytes: i64,
     pub stderr_preview: Option<String>,
@@ -359,6 +361,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         "ALTER TABLE command_spans ADD COLUMN piped_filter TEXT",
         "ALTER TABLE command_spans ADD COLUMN state_dir_hint TEXT",
         "ALTER TABLE command_spans ADD COLUMN is_truncated INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE command_spans ADD COLUMN raw_stdout_bytes INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE command_spans ADD COLUMN is_chained INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE command_spans ADD COLUMN is_long_duration INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE command_spans ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0",
@@ -538,18 +541,19 @@ pub fn upsert_session(conn: &Connection, s: &SessionRecord) -> Result<()> {
 }
 
 pub fn insert_command_span(conn: &Connection, sp: &CommandSpanRecord) -> Result<()> {
+    let raw_stdout_bytes = sp.raw_stdout_bytes.max(sp.stdout_bytes);
     conn.execute(
         "INSERT OR REPLACE INTO command_spans (
           span_id, session_id, source_file, source_kind, agent_kind, tool_call_id,
           turn_idx, seq_idx, workspace_id, repo_id, repo_name, git_head, actor,
           category, is_repo_cli, surface_version, cmd_bin, cmd_template, raw_redacted,
-          exit_code, duration_ms, stdout_bytes, stdout_tokens, stderr_bytes,
+          exit_code, duration_ms, stdout_bytes, raw_stdout_bytes, stdout_tokens, stderr_bytes,
           stderr_preview, noise_kind, is_orientation, piped_filter, state_dir_hint,
           is_truncated, is_chained, is_long_duration, interrupted, started_at
         ) VALUES (
           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
           ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-          ?31, ?32, ?33, ?34
+          ?31, ?32, ?33, ?34, ?35
         )",
         params![
             sp.span_id,
@@ -574,6 +578,7 @@ pub fn insert_command_span(conn: &Connection, sp: &CommandSpanRecord) -> Result<
             sp.exit_code,
             sp.duration_ms,
             sp.stdout_bytes,
+            raw_stdout_bytes,
             sp.stdout_tokens,
             sp.stderr_bytes,
             sp.stderr_preview,

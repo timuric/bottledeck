@@ -94,7 +94,8 @@ where
 /// Bump when adapters change how transcripts are parsed or classified. The next sync on a ledger
 /// written by an older parser then re-ingests every file once (tracked in `PRAGMA user_version`).
 /// 1: JSON tool results are judged by their error markers, not by error-sounding payload text.
-pub const PARSER_VERSION: i64 = 1;
+/// 2: Pre-truncation `raw_stdout_bytes`, `mise -C` global-flag normalization, `.quine/worktrees` cwd inference.
+pub const PARSER_VERSION: i64 = 2;
 
 pub fn sync_all(conn: &mut Connection, roots: &AdapterRoots, force: bool) -> Result<SyncStats> {
     let ledger_parser: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;

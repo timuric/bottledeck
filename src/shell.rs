@@ -580,6 +580,40 @@ pub fn parse_command_tokens(raw_tokens: &[String], raw_text: &str) -> Option<Par
         cmd_bin.clone()
     }];
 
+    // Strip leading global `mise` options (`-C <dir>`, `--cd <dir>`, `-q`, `-E <env>`, etc.)
+    // so `mise -C /path/to/wt run preview -- list` normalizes identically to `mise run preview list`
+    // instead of collapsing into `mise run -C`.
+    let args: &[String] = if cmd_bin == "mise" {
+        let mut m = 0usize;
+        while m < args.len() {
+            let a = args[m].as_str();
+            if matches!(a, "-C" | "--cd" | "-E" | "--env" | "-j" | "--jobs") {
+                m += if m + 1 < args.len() { 2 } else { 1 };
+            } else if a.starts_with("--cd=")
+                || a.starts_with("--env=")
+                || a.starts_with("--jobs=")
+                || matches!(
+                    a,
+                    "-q" | "--quiet"
+                        | "-v"
+                        | "--verbose"
+                        | "-y"
+                        | "--yes"
+                        | "--raw"
+                        | "--no-config"
+                        | "--silent"
+                )
+            {
+                m += 1;
+            } else {
+                break;
+            }
+        }
+        &args[m..]
+    } else {
+        args
+    };
+
     // Semantic unwrapping for common wrappers so metrics attribute to the real operation:
     // 1. `mise run job -- run --name <NAME> -- <inner>` -> `mise job:<NAME>` (or inner cmd)
     // 2. `mise run verify -- --scope <SCOPE>` -> `mise run verify --scope=<SCOPE>`

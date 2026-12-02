@@ -151,6 +151,10 @@ pub struct CommandStat {
     pub runs: usize,
     pub error_count: usize,
     pub error_rate: f64,
+    pub truncated_count: usize,
+    pub truncated_rate: f64,
+    pub max_raw_stdout_bytes: i64,
+    pub total_raw_stdout_bytes: i64,
     pub piped_count: usize,
     pub top_pipe_filter: Option<String>,
     pub p50_stdout_tokens: i64,
@@ -265,6 +269,8 @@ pub struct TraceSample {
     pub exit_code: Option<i64>,
     pub duration_ms: Option<i64>,
     pub stdout_tokens: i64,
+    pub raw_stdout_bytes: i64,
+    pub is_truncated: bool,
     pub noise_kind: Option<String>,
     pub stderr_preview: Option<String>,
     pub next_cmd: Option<String>,
@@ -455,6 +461,8 @@ struct SpanRow {
     exit_code: Option<i64>,
     duration_ms: Option<i64>,
     stdout_tokens: i64,
+    raw_stdout_bytes: i64,
+    is_truncated: bool,
     stderr_preview: Option<String>,
     noise_kind: Option<String>,
     is_orientation: bool,
@@ -559,7 +567,8 @@ fn map_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
 
 const SPAN_SELECT_COLS: &str = "session_id, agent_kind, turn_idx, workspace_id, repo_id, COALESCE(repo_name, repo_id),
                 category, is_repo_cli, cmd_bin, cmd_template, raw_redacted, exit_code, duration_ms,
-                stdout_tokens, stderr_preview, noise_kind, is_orientation, piped_filter, state_dir_hint,
+                stdout_tokens, CASE WHEN raw_stdout_bytes > stdout_bytes THEN raw_stdout_bytes ELSE stdout_bytes END,
+                is_truncated, stderr_preview, noise_kind, is_orientation, piped_filter, state_dir_hint,
                 is_chained, source_kind, started_at";
 
 fn map_span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SpanRow> {
@@ -578,14 +587,16 @@ fn map_span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SpanRow> {
         exit_code: r.get(11)?,
         duration_ms: r.get(12)?,
         stdout_tokens: r.get(13)?,
-        stderr_preview: r.get(14)?,
-        noise_kind: r.get(15)?,
-        is_orientation: r.get::<_, i64>(16)? != 0,
-        piped_filter: r.get(17)?,
-        state_dir_hint: r.get(18)?,
-        is_chained: r.get::<_, i64>(19)? != 0,
-        source_kind: r.get(20)?,
-        started_at: r.get(21)?,
+        raw_stdout_bytes: r.get(14)?,
+        is_truncated: r.get::<_, i64>(15)? != 0,
+        stderr_preview: r.get(16)?,
+        noise_kind: r.get(17)?,
+        is_orientation: r.get::<_, i64>(18)? != 0,
+        piped_filter: r.get(19)?,
+        state_dir_hint: r.get(20)?,
+        is_chained: r.get::<_, i64>(21)? != 0,
+        source_kind: r.get(22)?,
+        started_at: r.get(23)?,
     })
 }
 
@@ -1726,6 +1737,7 @@ pub fn analyze_repo(
         is_repo_cli: bool,
         runs: usize,
         errors: usize,
+        truncated_count: usize,
         piped_count: usize,
         by_harness: BTreeMap<String, usize>,
         error_by_harness: BTreeMap<String, usize>,
@@ -1735,11 +1747,13 @@ pub fn analyze_repo(
         durations_ms: Vec<i64>,
         unchained_durations_ms: Vec<i64>,
         total_stdout_tokens: i64,
+        total_raw_stdout_bytes: i64,
+        max_raw_stdout_bytes: i64,
         total_effective_tokens: i64,
         total_duration_ms: i64,
         noises: Vec<String>,
         error_samples: Vec<String>,
-        heaviest_sample: Option<(i64, String, i64, Option<i64>)>, // (toks, raw, turn, exit)
+        heaviest_sample: Option<(i64, i64, bool, String, i64, Option<i64>)>, // (raw_bytes, toks, truncated, raw, turn, exit)
     }
     let mut by_tpl: HashMap<String, TplAcc> = HashMap::new();
     for sp in &spans {
@@ -1753,6 +1767,7 @@ pub fn analyze_repo(
                 is_repo_cli: sp.is_repo_cli,
                 runs: 0,
                 errors: 0,
+                truncated_count: 0,
                 piped_count: 0,
                 by_harness: BTreeMap::new(),
                 error_by_harness: BTreeMap::new(),
@@ -1762,6 +1777,8 @@ pub fn analyze_repo(
                 durations_ms: Vec::new(),
                 unchained_durations_ms: Vec::new(),
                 total_stdout_tokens: 0,
+                total_raw_stdout_bytes: 0,
+                max_raw_stdout_bytes: 0,
                 total_effective_tokens: 0,
                 total_duration_ms: 0,
                 noises: Vec::new(),
@@ -1770,6 +1787,9 @@ pub fn analyze_repo(
             });
         g.runs += 1;
         *g.by_harness.entry(hkey.clone()).or_insert(0) += 1;
+        if sp.is_truncated {
+            g.truncated_count += 1;
+        }
         if sp.exit_code.is_some_and(|c| c != 0) {
             g.errors += 1;
             *g.error_by_harness.entry(hkey.clone()).or_insert(0) += 1;
@@ -1804,17 +1824,24 @@ pub fn analyze_repo(
             }
             g.total_duration_ms += d;
         }
+        let raw_b = sp.raw_stdout_bytes.max(sp.stdout_tokens.saturating_mul(4));
         g.total_stdout_tokens += sp.stdout_tokens;
+        g.total_raw_stdout_bytes += raw_b;
+        g.max_raw_stdout_bytes = g.max_raw_stdout_bytes.max(raw_b);
         g.total_effective_tokens += eff;
         if let Some(n) = &sp.noise_kind {
             g.noises.push(n.clone());
         }
         if g.heaviest_sample
             .as_ref()
-            .is_none_or(|(best, _, _, _)| sp.stdout_tokens > *best)
+            .is_none_or(|(best_raw, best_toks, _, _, _, _)| {
+                raw_b > *best_raw || (raw_b == *best_raw && sp.stdout_tokens > *best_toks)
+            })
         {
             g.heaviest_sample = Some((
+                raw_b,
                 sp.stdout_tokens,
+                sp.is_truncated,
                 sp.raw_redacted.clone(),
                 sp.turn_idx,
                 sp.exit_code,
@@ -1826,7 +1853,7 @@ pub fn analyze_repo(
     let docs_target = repo_ctx.docs_fix_target();
     let mut raw_opps: Vec<Opportunity> = Vec::new();
 
-    // A. Noisy Infra / Build / Test Output (ranked by effective downstream token tax; suppress raw exploration & generic interpreters)
+    // A. Noisy Infra / Build / Test Output (ranked by effective downstream token tax + truncation/raw bloat; suppress raw exploration & generic interpreters)
     for g in by_tpl.values() {
         if g.category == "exploration"
             || is_generic_git_read(&g.cmd_template)
@@ -1836,17 +1863,34 @@ pub fn analyze_repo(
         }
         let p50 = percentile_i64(&g.stdout_toks, 50.0);
         let p95 = percentile_i64(&g.stdout_toks, 95.0);
-        if g.total_stdout_tokens >= 1500 && (p50 >= 350 || p95 >= 1200) {
+        let hits_size_gate = g.total_stdout_tokens >= 1500 && (p50 >= 350 || p95 >= 1200);
+        let hits_trunc_gate = (g.truncated_count >= 2 && g.max_raw_stdout_bytes >= 12_000)
+            || (g.runs >= 2 && g.max_raw_stdout_bytes >= 25_000);
+        if hits_size_gate || hits_trunc_gate {
             let share = if total_stdout_tokens > 0 {
                 ((g.total_stdout_tokens as f64 / total_stdout_tokens as f64) * 100.0).round() as i64
             } else {
                 0
             };
+            let trunc_rate = round3(g.truncated_count as f64 / g.runs.max(1) as f64);
             let noise = mode_str(&g.noises).unwrap_or_else(|| "verbose_stdout".to_string());
             let mut ev = BTreeMap::new();
             ev.insert("runs".into(), serde_json::json!(g.runs));
             ev.insert("p50_stdout_tokens".into(), serde_json::json!(p50));
             ev.insert("p95_stdout_tokens".into(), serde_json::json!(p95));
+            ev.insert(
+                "truncated_count".into(),
+                serde_json::json!(g.truncated_count),
+            );
+            ev.insert("truncated_rate".into(), serde_json::json!(trunc_rate));
+            ev.insert(
+                "max_raw_stdout_bytes".into(),
+                serde_json::json!(g.max_raw_stdout_bytes),
+            );
+            ev.insert(
+                "total_raw_stdout_bytes".into(),
+                serde_json::json!(g.total_raw_stdout_bytes),
+            );
             ev.insert(
                 "effective_context_tokens".into(),
                 serde_json::json!(g.total_effective_tokens),
@@ -1856,9 +1900,16 @@ pub fn analyze_repo(
             let proof = g
                 .heaviest_sample
                 .as_ref()
-                .map(|(toks, raw, turn, ec)| {
+                .map(|(raw_b, toks, trunc, raw, turn, ec)| {
+                    let raw_note = if *trunc && *raw_b > toks.saturating_mul(4) {
+                        format!(", truncated, raw {:.1} KB", *raw_b as f64 / 1024.0)
+                    } else if *trunc {
+                        ", truncated".to_string()
+                    } else {
+                        String::new()
+                    };
                     vec![format!(
-                        "t{turn}: `{}` -> {} stdout toks (exit={}, noise={noise})",
+                        "t{turn}: `{}` -> {} stdout toks (exit={}, noise={noise}{raw_note})",
                         truncate(raw, 90),
                         format_compact(*toks),
                         ec.map_or("?".into(), |c| c.to_string())
@@ -1866,15 +1917,28 @@ pub fn analyze_repo(
                 })
                 .unwrap_or_default();
 
+            let trunc_note = if g.truncated_count > 0 {
+                format!(
+                    ", {} truncated, max raw {:.1} KB",
+                    g.truncated_count,
+                    g.max_raw_stdout_bytes as f64 / 1024.0
+                )
+            } else {
+                String::new()
+            };
+
             raw_opps.push(Opportunity {
                 id: String::new(),
                 scope: scope_for_cmd(&g.cmd_template),
                 kind: "noisy_task_output".to_string(),
                 fix_target: task_target.clone(),
                 target: g.cmd_template.clone(),
-                score: g.total_effective_tokens / 4 + g.total_stdout_tokens,
+                score: g.total_effective_tokens / 2
+                    + g.total_stdout_tokens
+                    + (g.total_raw_stdout_bytes / 8)
+                    + (g.truncated_count as i64) * 10_000,
                 impact_summary: format!(
-                    "{} raw stdout (~{} effective context toks, {share}% of output) across {} runs",
+                    "{} raw stdout (~{} effective context toks, {share}% of output) across {} runs{trunc_note}",
                     format_compact(g.total_stdout_tokens),
                     format_compact(g.total_effective_tokens),
                     g.runs
@@ -2075,7 +2139,7 @@ pub fn analyze_repo(
             let proof = g
                 .heaviest_sample
                 .as_ref()
-                .map(|(_, raw, turn, _)| {
+                .map(|(_, _, _, raw, turn, _)| {
                     vec![format!(
                         "t{turn}: `{}` (p50 {}, p95 {} across {} runs)",
                         truncate(raw, 90),
@@ -3189,9 +3253,36 @@ pub fn analyze_repo(
             repo_opps.push(o);
         }
     }
-    let opportunities: Vec<Opportunity> = repo_opps
+    let selected_repo_opps: Vec<Opportunity> = if max_opportunities <= 20 {
+        // Keep headline reports diverse: cap any single finding kind at 2 slots (3 for larger
+        // slices up to 20) during the primary pass so repeated file rereads or polling loops
+        // don't crowd out noisy CLI tasks, then backfill remaining slots in score order if
+        // fewer than `max_opportunities` were picked.
+        let per_kind_cap = if max_opportunities <= 12 { 2 } else { 3 };
+        let mut primary: Vec<Opportunity> = Vec::with_capacity(max_opportunities);
+        let mut overflow: Vec<Opportunity> = Vec::new();
+        let mut per_kind: HashMap<String, usize> = HashMap::new();
+        for o in repo_opps {
+            let cnt = per_kind.entry(o.kind.clone()).or_insert(0);
+            if *cnt < per_kind_cap && primary.len() < max_opportunities {
+                *cnt += 1;
+                primary.push(o);
+            } else {
+                overflow.push(o);
+            }
+        }
+        for o in overflow {
+            if primary.len() >= max_opportunities {
+                break;
+            }
+            primary.push(o);
+        }
+        primary
+    } else {
+        repo_opps.into_iter().take(max_opportunities).collect()
+    };
+    let opportunities: Vec<Opportunity> = selected_repo_opps
         .into_iter()
-        .take(max_opportunities)
         .enumerate()
         .map(|(i, mut o)| {
             o.id = format!("opp-{}", i + 1);
@@ -3200,7 +3291,11 @@ pub fn analyze_repo(
         .collect();
     let harness_overhead: Vec<Opportunity> = harness_opps
         .into_iter()
-        .take(12)
+        .take(if max_opportunities <= 20 {
+            12
+        } else {
+            max_opportunities
+        })
         .enumerate()
         .map(|(i, mut o)| {
             o.id = format!("h-{}", i + 1);
@@ -3224,6 +3319,10 @@ pub fn analyze_repo(
                 runs: g.runs,
                 error_count: g.errors,
                 error_rate: round3(g.errors as f64 / g.runs.max(1) as f64),
+                truncated_count: g.truncated_count,
+                truncated_rate: round3(g.truncated_count as f64 / g.runs.max(1) as f64),
+                max_raw_stdout_bytes: g.max_raw_stdout_bytes,
+                total_raw_stdout_bytes: g.total_raw_stdout_bytes,
                 piped_count: g.piped_count,
                 top_pipe_filter: mode_str(&g.pipe_filters),
                 p50_stdout_tokens: percentile_i64(&g.stdout_toks, 50.0),
@@ -3445,6 +3544,8 @@ pub fn match_finding_samples(
                 exit_code: Some(if is_err { 1 } else { 0 }),
                 duration_ms: dur,
                 stdout_tokens: toks,
+                raw_stdout_bytes: toks.saturating_mul(4),
+                is_truncated: is_trunc,
                 noise_kind: if is_trunc {
                     Some("truncated".into())
                 } else {
@@ -3500,6 +3601,8 @@ pub fn match_finding_samples(
                 exit_code: Some(if is_err { 1 } else { 0 }),
                 duration_ms: dur,
                 stdout_tokens: toks,
+                raw_stdout_bytes: toks.saturating_mul(4),
+                is_truncated: false,
                 noise_kind: None,
                 stderr_preview: err_prev
                     .as_deref()
@@ -3552,6 +3655,8 @@ pub fn match_finding_samples(
                 exit_code: Some(0),
                 duration_ms: None,
                 stdout_tokens: toks,
+                raw_stdout_bytes: toks.saturating_mul(4),
+                is_truncated: false,
                 noise_kind: None,
                 stderr_preview: None,
                 next_cmd: None,
@@ -3654,6 +3759,8 @@ pub fn match_finding_samples(
                     None
                 },
                 stdout_tokens: total_t,
+                raw_stdout_bytes: total_t.saturating_mul(4),
+                is_truncated: false,
                 noise_kind: None,
                 stderr_preview: None,
                 next_cmd: None,
@@ -3729,6 +3836,8 @@ pub fn match_finding_samples(
                 exit_code: sp.exit_code,
                 duration_ms: sp.duration_ms,
                 stdout_tokens: sp.stdout_tokens,
+                raw_stdout_bytes: sp.raw_stdout_bytes,
+                is_truncated: sp.is_truncated,
                 noise_kind: sp.noise_kind.clone(),
                 stderr_preview: clean_err,
                 next_cmd: next.map(|n| n.cmd_template.clone()),
@@ -3741,7 +3850,7 @@ pub fn match_finding_samples(
 
     matched.sort_by_key(|s| {
         std::cmp::Reverse(
-            s.stdout_tokens
+            s.stdout_tokens.max(s.raw_stdout_bytes / 4)
                 + if s.exit_code.is_some_and(|c| c != 0) {
                     2000
                 } else {
@@ -4256,7 +4365,8 @@ pub fn query_commands(
 
     let mut sp_stmt = conn.prepare(
         "SELECT session_id, agent_kind, turn_idx, category, is_repo_cli, cmd_template, exit_code, duration_ms,
-                stdout_tokens, noise_kind, piped_filter, is_chained
+                stdout_tokens, CASE WHEN raw_stdout_bytes > stdout_bytes THEN raw_stdout_bytes ELSE stdout_bytes END,
+                is_truncated, noise_kind, piped_filter, is_chained
          FROM command_spans
          WHERE repo_id = ?1
            AND started_at >= ?2 AND started_at < ?3
@@ -4271,6 +4381,7 @@ pub fn query_commands(
         is_repo_cli: bool,
         runs: usize,
         errors: usize,
+        truncated: usize,
         piped: usize,
         by_harness: BTreeMap<String, usize>,
         pipes: Vec<String>,
@@ -4278,6 +4389,8 @@ pub fn query_commands(
         durs: Vec<i64>,
         unchained_durs: Vec<i64>,
         sum_toks: i64,
+        sum_raw_bytes: i64,
+        max_raw_bytes: i64,
         sum_eff: i64,
         sum_dur: i64,
         noises: Vec<String>,
@@ -4294,14 +4407,31 @@ pub fn query_commands(
             r.get::<_, Option<i64>>(6)?,
             r.get::<_, Option<i64>>(7)?,
             r.get::<_, i64>(8)?,
-            r.get::<_, Option<String>>(9)?,
-            r.get::<_, Option<String>>(10)?,
-            r.get::<_, i64>(11)? != 0,
+            r.get::<_, i64>(9)?,
+            r.get::<_, i64>(10)? != 0,
+            r.get::<_, Option<String>>(11)?,
+            r.get::<_, Option<String>>(12)?,
+            r.get::<_, i64>(13)? != 0,
         ))
     })?;
 
     for row in rows.flatten() {
-        let (sid, ag, turn_idx, cat, is_cli, tpl, ec, dur, toks, noise, pf, is_chained) = row;
+        let (
+            sid,
+            ag,
+            turn_idx,
+            cat,
+            is_cli,
+            tpl,
+            ec,
+            dur,
+            toks,
+            raw_bytes,
+            is_trunc,
+            noise,
+            pf,
+            is_chained,
+        ) = row;
         if let Some(cf) = category_filter
             && !cat.eq_ignore_ascii_case(cf)
         {
@@ -4317,6 +4447,7 @@ pub fn query_commands(
             is_repo_cli: is_cli,
             runs: 0,
             errors: 0,
+            truncated: 0,
             piped: 0,
             by_harness: BTreeMap::new(),
             pipes: Vec::new(),
@@ -4324,6 +4455,8 @@ pub fn query_commands(
             durs: Vec::new(),
             unchained_durs: Vec::new(),
             sum_toks: 0,
+            sum_raw_bytes: 0,
+            max_raw_bytes: 0,
             sum_eff: 0,
             sum_dur: 0,
             noises: Vec::new(),
@@ -4333,12 +4466,18 @@ pub fn query_commands(
         if ec.is_some_and(|c| c != 0) {
             e.errors += 1;
         }
+        if is_trunc {
+            e.truncated += 1;
+        }
         if let Some(p) = pf {
             e.piped += 1;
             e.pipes.push(p);
         }
+        let rb = raw_bytes.max(toks.saturating_mul(4));
         e.toks.push(toks);
         e.sum_toks += toks;
+        e.sum_raw_bytes += rb;
+        e.max_raw_bytes = e.max_raw_bytes.max(rb);
         e.sum_eff += eff;
         if let Some(d) = dur {
             e.durs.push(d);
@@ -4368,6 +4507,10 @@ pub fn query_commands(
                 runs: g.runs,
                 error_count: g.errors,
                 error_rate: round3(g.errors as f64 / g.runs.max(1) as f64),
+                truncated_count: g.truncated,
+                truncated_rate: round3(g.truncated as f64 / g.runs.max(1) as f64),
+                max_raw_stdout_bytes: g.max_raw_bytes,
+                total_raw_stdout_bytes: g.sum_raw_bytes,
                 piped_count: g.piped,
                 top_pipe_filter: mode_str(&g.pipes),
                 p50_stdout_tokens: percentile_i64(&g.toks, 50.0),
@@ -4394,6 +4537,17 @@ pub fn query_commands(
 
     match sort_by {
         "tokens" => out.sort_by_key(|c| std::cmp::Reverse(c.total_stdout_tokens)),
+        "raw" => out.sort_by(|a, b| {
+            b.total_raw_stdout_bytes
+                .cmp(&a.total_raw_stdout_bytes)
+                .then_with(|| b.max_raw_stdout_bytes.cmp(&a.max_raw_stdout_bytes))
+        }),
+        "truncated" => out.sort_by(|a, b| {
+            b.truncated_count
+                .cmp(&a.truncated_count)
+                .then_with(|| b.max_raw_stdout_bytes.cmp(&a.max_raw_stdout_bytes))
+                .then_with(|| b.total_stdout_tokens.cmp(&a.total_stdout_tokens))
+        }),
         "wait" => out.sort_by(|a, b| b.total_wait_s.total_cmp(&a.total_wait_s)),
         "runs" => out.sort_by_key(|c| std::cmp::Reverse(c.runs)),
         "errors" => out.sort_by(|a, b| {

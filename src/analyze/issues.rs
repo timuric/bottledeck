@@ -507,14 +507,22 @@ fn observe(kind: &str, target: &str, sd: &SessionData) -> Option<Obs> {
             })
         }
         "noisy_task_output" => {
-            let toks: Vec<i64> = tpl_runs().map(|s| s.stdout_tokens).collect();
-            if toks.is_empty() {
+            let runs: Vec<&SpanRow> = tpl_runs().collect();
+            if runs.is_empty() {
                 return None;
             }
+            let toks: Vec<i64> = runs.iter().map(|s| s.stdout_tokens).collect();
             let p50 = percentile_i64(&toks, 50.0);
             let max = toks.iter().copied().max().unwrap_or(0);
-            let affected = p50 >= 350 || max >= 1200;
-            let noisy = toks.iter().filter(|&&t| t >= 350).count();
+            let any_truncated = runs.iter().any(|s| s.is_truncated);
+            let max_raw = runs.iter().map(|s| s.raw_stdout_bytes).max().unwrap_or(0);
+            let affected = p50 >= 350 || max >= 1200 || any_truncated || max_raw >= 12_000;
+            let noisy = runs
+                .iter()
+                .filter(|s| {
+                    s.stdout_tokens >= 350 || s.is_truncated || s.raw_stdout_bytes >= 12_000
+                })
+                .count();
             Some(Obs {
                 affected,
                 hits: if affected { noisy.max(1) } else { 0 },
@@ -1109,7 +1117,7 @@ fn build_track(c: &Candidate, sessions: &[SessionData], markers: &[IssueMarker])
 /// Track every session-observable issue the detectors find in `range`, plus every issue with a
 /// fix marker (so a fixed issue stays visible after the aggregate detector stops firing).
 pub fn track_issues(conn: &Connection, repo_id: &str, range: &TimeRange) -> Result<IssuesReport> {
-    let report = analyze_repo(conn, repo_id, range, 200)?;
+    let report = analyze_repo(conn, repo_id, range, usize::MAX)?;
     let markers = list_markers(conn, repo_id)?;
 
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -1191,7 +1199,7 @@ pub fn resolve_issue_ref(
     if parse_issue_key(q).is_some() {
         return Ok(vec![q.to_string()]);
     }
-    let report = analyze_repo(conn, repo_id, range, 200)?;
+    let report = analyze_repo(conn, repo_id, range, usize::MAX)?;
     let all: Vec<_> = report
         .opportunities
         .iter()

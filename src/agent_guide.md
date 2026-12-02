@@ -55,7 +55,7 @@ restricts every table to that harness's sessions, and report headers show it (`3
 | Did my fix work? Is the issue still happening? | `issues --repo R` / `issues <key> --repo R` |
 | Record when a fix landed | `mark <key> --at <commit> --note "…" --repo R` |
 | Aggregate before/after around a change | `diff --since <commit or date> --repo R` |
-| Most expensive / slowest / failing commands | `commands --repo R --sort effective/tokens/wait/runs/errors/pipes` |
+| Most expensive / slowest / truncated / failing commands | `commands --repo R --sort effective/tokens/raw/truncated/wait/runs/errors/pipes` |
 | Recurring command errors | `errors --repo R` |
 | MCP and other non-shell tool failures, big outputs | `tools --repo R --sort errors/calls/bytes/truncated [--mcp-only]` |
 | Heaviest sessions | `sessions --repo R --sort tokens/wait/stdout/errors` |

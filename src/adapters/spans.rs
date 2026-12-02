@@ -130,6 +130,7 @@ pub fn parse_file(file_path: &Path, resolver: &mut WorkspaceResolver<'_>) -> Res
             exit_code: rec.get("exit_code").and_then(Value::as_i64),
             duration_ms,
             stdout_bytes,
+            raw_stdout_bytes: stdout_bytes,
             stdout_tokens: estimate_tokens_bytes(stdout_bytes.max(0) as usize),
             stderr_bytes,
             stderr_preview: rec

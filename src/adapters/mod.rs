@@ -12,9 +12,11 @@ use crate::shell::{
 };
 use crate::workspace::WorkspaceResolver;
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use walkdir::WalkDir;
 
 #[derive(Debug, Default)]
@@ -118,6 +120,80 @@ pub fn detect_truncation(text: &str) -> bool {
         || lower.contains("output was truncated")
         || lower.contains("warning: truncated output")
         || lower.contains("truncated at the ")
+        || lower.contains("<truncated ")
+        || lower.contains("from the middle of the output")
+        || lower.contains("full output in a file at")
+}
+
+/// Recover pre-truncation raw output byte count when a harness clipped command/tool output.
+///
+/// Inspects:
+/// 1. Antigravity inline notices: `<truncated 115200 of 125100 bytes from the middle of the output>`
+/// 2. Antigravity sibling overflow files: `file:///.../.system_generated/steps/<N>/output.txt`
+/// 3. Codex headers: `Original token count: <N>`
+/// 4. Generic `<N> bytes/chars/tokens truncated` counters
+pub fn extract_raw_output_bytes(text: &str, source_file: Option<&str>) -> Option<i64> {
+    const MAX_REASONABLE_BYTES: i64 = 512 * 1024 * 1024;
+    let in_ctx = text.len() as i64;
+    let mut best: Option<i64> = None;
+    let mut consider = |bytes: i64| {
+        if bytes > in_ctx && bytes <= MAX_REASONABLE_BYTES {
+            best = Some(best.map_or(bytes, |cur| cur.max(bytes)));
+        }
+    };
+
+    static AGY_MIDDLE_RE: OnceLock<Regex> = OnceLock::new();
+    let agy_mid = AGY_MIDDLE_RE
+        .get_or_init(|| Regex::new(r"(?i)<truncated\s+\d+\s+of\s+(\d+)\s+bytes").unwrap());
+    if let Some(caps) = agy_mid.captures(text)
+        && let Ok(total) = caps[1].parse::<i64>()
+    {
+        consider(total);
+    }
+
+    static AGY_FILE_RE: OnceLock<Regex> = OnceLock::new();
+    let agy_file = AGY_FILE_RE.get_or_init(|| {
+        Regex::new(r#"file://(/[^)\s'"<>]+?\.system_generated/steps/(\d+)/output\.txt)"#).unwrap()
+    });
+    if let Some(caps) = agy_file.captures(text) {
+        let uri_path = Path::new(&caps[1]);
+        if let Ok(meta) = std::fs::metadata(uri_path) {
+            consider(meta.len() as i64);
+        } else if let Some(src) = source_file
+            && let Some(sys_dir) = Path::new(src).parent().and_then(|p| p.parent())
+        {
+            let rel = sys_dir.join("steps").join(&caps[2]).join("output.txt");
+            if let Ok(meta) = std::fs::metadata(rel) {
+                consider(meta.len() as i64);
+            }
+        }
+    }
+
+    static CODEX_ORIG_TOKS_RE: OnceLock<Regex> = OnceLock::new();
+    let codex_orig = CODEX_ORIG_TOKS_RE
+        .get_or_init(|| Regex::new(r"(?i)original token count:\s*(\d+)").unwrap());
+    if let Some(caps) = codex_orig.captures(text)
+        && let Ok(toks) = caps[1].parse::<i64>()
+    {
+        consider(toks.saturating_mul(4));
+    }
+
+    static DELTA_TRUNC_RE: OnceLock<Regex> = OnceLock::new();
+    let delta_re = DELTA_TRUNC_RE
+        .get_or_init(|| Regex::new(r"(?i)(\d+)\s+(bytes?|chars?|tokens?)\s+truncated").unwrap());
+    if let Some(caps) = delta_re.captures(text)
+        && let Ok(n) = caps[1].parse::<i64>()
+    {
+        let unit = caps[2].to_ascii_lowercase();
+        let omitted = if unit.starts_with("token") {
+            n.saturating_mul(4)
+        } else {
+            n
+        };
+        consider(in_ctx.saturating_add(omitted));
+    }
+
+    best
 }
 
 /// Detect whether an initial prompt marks a context handoff / resumed continuation session.
@@ -576,6 +652,9 @@ pub fn build_command_spans(
     }
 
     let total_stdout_bytes = args.stdout_text.len() as i64;
+    let raw_total_stdout_bytes = extract_raw_output_bytes(args.stdout_text, Some(args.source_file))
+        .unwrap_or(total_stdout_bytes)
+        .max(total_stdout_bytes);
     let total_stderr_bytes = args.stderr_text.len() as i64;
     let total_stdout_tokens = estimate_tokens_bytes(args.stdout_text.len());
     let noise_kind = classify_output_noise(args.stdout_text, args.exit_code);
@@ -592,12 +671,14 @@ pub fn build_command_spans(
             .iter()
             .any(|s| matches!(s.separator.as_str(), "&&" | "||" | ";" | "\n" | "&"));
     let per_stdout_bytes = total_stdout_bytes / count;
+    let per_raw_stdout_bytes = raw_total_stdout_bytes / count;
     let per_stdout_tokens = total_stdout_tokens / count;
     let (validated_dur, is_long_duration) =
         classify_tool_duration(args.duration_ms, args.is_explicit_duration);
     let per_duration = validated_dur.map(|d| d / count);
 
-    let is_truncated = detect_truncation(args.stdout_text);
+    let is_truncated =
+        detect_truncation(args.stdout_text) || raw_total_stdout_bytes > total_stdout_bytes;
     let base_ws = args.base_cwd.and_then(|c| resolver.resolve(c));
     let base_is_real = base_ws
         .as_ref()
@@ -676,6 +757,7 @@ pub fn build_command_spans(
             exit_code: seg_exit_code,
             duration_ms: per_duration,
             stdout_bytes: per_stdout_bytes,
+            raw_stdout_bytes: per_raw_stdout_bytes,
             stdout_tokens: per_stdout_tokens,
             stderr_bytes: if is_last { total_stderr_bytes } else { 0 },
             stderr_preview: if is_last {

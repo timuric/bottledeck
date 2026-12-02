@@ -56,7 +56,7 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::enum_variant_names)]
 enum Commands {
-    /// Print the agent usage guide (or install it as a Claude Code / Codex skill)
+    /// Print the agent usage guide (or install it as a Claude Code / Codex / Antigravity skill)
     #[command(visible_alias = "guide")]
     AgentGuide {
         /// Install the guide as a skill (SKILL.md) for agent harnesses instead of printing it
@@ -233,8 +233,8 @@ enum Commands {
         /// Only sessions that started strictly before this point (same formats); without --since/--window it covers all earlier history
         #[arg(long)]
         until: Option<String>,
-        /// effective: context cost; tokens: raw stdout; wait: wall time; runs; errors; pipes: output piped/filtered
-        #[arg(long, default_value = "effective", value_parser = ["effective", "tokens", "wait", "runs", "errors", "pipes"])]
+        /// effective: context cost; tokens: in-context stdout; raw: pre-truncation raw bytes; truncated: truncated call count; wait: wall time; runs; errors; pipes: output piped/filtered
+        #[arg(long, default_value = "effective", value_parser = ["effective", "tokens", "raw", "truncated", "wait", "runs", "errors", "pipes"])]
         sort: String,
         /// Only one command category
         #[arg(long, value_parser = ["exploration", "vcs_ci", "repo_task", "build_test", "polling", "package_mgr", "other"])]
