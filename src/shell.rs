@@ -527,8 +527,24 @@ pub fn parse_command_tokens(raw_tokens: &[String], raw_text: &str) -> Option<Par
 
     let args = &tokens[1..];
 
-    let is_local_script =
-        raw_bin.starts_with("./") || raw_bin.contains("/scripts/") || raw_bin.contains("/bin/");
+    let is_toolchain_bin = raw_bin.starts_with("/usr/")
+        || raw_bin.starts_with("/bin/")
+        || raw_bin.starts_with("/sbin/")
+        || raw_bin.starts_with("/opt/homebrew/")
+        || raw_bin.starts_with("/System/")
+        || raw_bin.contains("/.local/bin/")
+        || raw_bin.contains("/.local/share/mise/")
+        || raw_bin.contains("/.cargo/bin/")
+        || raw_bin.contains("/.nvm/")
+        || raw_bin.contains("/.volta/")
+        || raw_bin.contains("/.asdf/")
+        || raw_bin.contains("/.pyenv/")
+        || raw_bin.contains("/Cellar/");
+    let is_local_script = !is_toolchain_bin
+        && (raw_bin.starts_with("./")
+            || raw_bin.starts_with("../")
+            || raw_bin.starts_with("scripts/")
+            || raw_bin.contains("/scripts/"));
     let is_repo_task_bin = matches!(
         cmd_bin.as_str(),
         "mise" | "make" | "just" | "task" | "mage" | "rake" | "invoke" | "buck" | "bazel"
@@ -624,42 +640,62 @@ pub fn parse_command_tokens(raw_tokens: &[String], raw_text: &str) -> Option<Par
     {
         if task_name == "job" {
             let mut job_action = None;
-            let mut job_name = None;
-            let mut inner_cmd = None;
+            let mut inner_tokens: Vec<String> = Vec::new();
+            let mut is_help = false;
             let mut k = 2usize;
             let mut dd_count = 0usize;
             while k < args.len() {
                 if args[k] == "--" {
                     dd_count += 1;
                     if dd_count == 2 && k + 1 < args.len() {
-                        inner_cmd = Some(args[k + 1].clone());
+                        inner_tokens = args[k + 1..].to_vec();
                         break;
                     }
                     k += 1;
                     continue;
                 }
-                if job_action.is_none() && !args[k].starts_with('-') {
+                if args[k] == "--help" || args[k] == "-h" {
+                    is_help = true;
+                } else if job_action.is_none() && !args[k].starts_with('-') {
                     job_action = Some(args[k].clone());
                 } else if args[k] == "--name" && k + 1 < args.len() {
-                    job_name = Some(args[k + 1].clone());
                     k += 2;
                     continue;
-                } else if let Some(val) = args[k].strip_prefix("--name=") {
-                    job_name = Some(val.to_string());
                 }
                 k += 1;
             }
             let action = job_action.unwrap_or_else(|| "run".to_string());
-            let label = if let Some(name) = job_name {
-                format!("mise job:{action}:{name}")
-            } else if let Some(inner) = inner_cmd {
-                format!(
-                    "mise job:{action}:{}",
-                    Path::new(&inner)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&inner)
-                )
+            let label = if is_help {
+                format!("mise run job {action} --help")
+            } else if !inner_tokens.is_empty() {
+                // Attribute `mise run job -- run --name <slug> -- <inner>` to the inner command
+                // (never the ephemeral per-invocation `--name` slug).
+                let inner_bin = Path::new(&inner_tokens[0])
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&inner_tokens[0]);
+                if inner_bin == "mise" {
+                    let mut m = 1usize;
+                    while m < inner_tokens.len() {
+                        let a = inner_tokens[m].as_str();
+                        if matches!(a, "-C" | "--cd" | "-E" | "--env" | "-j" | "--jobs") {
+                            m += if m + 1 < inner_tokens.len() { 2 } else { 1 };
+                        } else if a.starts_with('-') {
+                            m += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if inner_tokens.get(m).is_some_and(|a| a == "run" || a == "r")
+                        && let Some(inner_task) = inner_tokens.get(m + 1)
+                    {
+                        format!("mise job:{action}:{inner_task}")
+                    } else {
+                        format!("mise job:{action}:mise")
+                    }
+                } else {
+                    format!("mise job:{action}:{inner_bin}")
+                }
             } else {
                 format!("mise run job {action}")
             };
@@ -670,7 +706,7 @@ pub fn parse_command_tokens(raw_tokens: &[String], raw_text: &str) -> Option<Par
             return Some(ParsedCommand {
                 cmd_bin,
                 cmd_template: label,
-                category: if action == "wait" || action == "status" {
+                category: if !is_help && (action == "wait" || action == "status") {
                     "polling"
                 } else {
                     "repo_task"
@@ -683,7 +719,12 @@ pub fn parse_command_tokens(raw_tokens: &[String], raw_text: &str) -> Option<Par
 
         if task_name == "verify" {
             let mut scope_val = None;
+            let mut is_help = false;
             for k in 2..args.len() {
+                if args[k] == "--help" || args[k] == "-h" {
+                    is_help = true;
+                    break;
+                }
                 if (args[k] == "--scope" || args[k] == "--task") && k + 1 < args.len() {
                     scope_val = Some(format!("{}={}", args[k], args[k + 1]));
                     break;
@@ -693,9 +734,13 @@ pub fn parse_command_tokens(raw_tokens: &[String], raw_text: &str) -> Option<Par
                     break;
                 }
             }
-            let label = match scope_val {
-                Some(s) => format!("mise run verify {s}"),
-                None => "mise run verify".to_string(),
+            let label = if is_help {
+                "mise run verify --help".to_string()
+            } else {
+                match scope_val {
+                    Some(s) => format!("mise run verify {s}"),
+                    None => "mise run verify".to_string(),
+                }
             };
             let mut raw_redacted = redact_secrets(raw_text);
             if raw_redacted.len() > 400 {
@@ -840,6 +885,11 @@ pub fn parse_command_tokens(raw_tokens: &[String], raw_text: &str) -> Option<Par
         if !after_dd && subcommands_left > 0 && subcmd_re.is_match(a) && !a.contains('/') {
             template_parts.push(a.clone());
             subcommands_left -= 1;
+            j += 1;
+            continue;
+        }
+        if after_dd && cmd_bin == "mise" && (a == "--help" || a == "-h") {
+            flags.push(a.clone());
             j += 1;
             continue;
         }
@@ -1218,6 +1268,7 @@ pub fn clean_error_preview(raw: &str) -> String {
     }
 
     let (mut high_signal, mut kept) = (Vec::new(), Vec::new());
+    let mut saw_sandbox_notice = false;
     for p in trimmed
         .split('\n')
         .flat_map(|l| l.split(" | "))
@@ -1231,6 +1282,12 @@ pub fn clean_error_preview(raw: &str) -> String {
             continue;
         }
         let pl = p.to_ascii_lowercase();
+        if pl.starts_with("there were sandbox errors")
+            || (pl.contains("sandbox") && pl.contains("bypasssandbox"))
+        {
+            saw_sandbox_notice = true;
+            continue;
+        }
         if high_signal.len() < 3 && ERROR_MARKERS.iter().any(|m| pl.contains(m)) {
             high_signal.push(p);
         }
@@ -1244,14 +1301,20 @@ pub fn clean_error_preview(raw: &str) -> String {
     } else {
         kept
     };
+    let prefix = if saw_sandbox_notice { "[sandbox] " } else { "" };
     if chosen.is_empty() {
-        if trimmed.starts_with("Created At:") || trimmed.starts_with("Script completed") {
+        if saw_sandbox_notice {
+            "[sandbox] sandbox error".to_string()
+        } else if trimmed.starts_with("Created At:") || trimmed.starts_with("Script completed") {
             String::new()
         } else {
             trimmed.chars().take(240).collect()
         }
     } else {
-        chosen.join(" | ").chars().take(240).collect()
+        format!("{prefix}{}", chosen.join(" | "))
+            .chars()
+            .take(280)
+            .collect()
     }
 }
 

@@ -709,3 +709,269 @@ fn e2e_parser_version_upgrade_reingests_raw_bytes_and_mise_c() {
     assert_eq!(raw_bytes, 61_000);
     assert_eq!(is_trunc, 1);
 }
+
+/// E2E 8: Unwrap Antigravity sandbox wrapper errors, keep toolchain bins out of repo_cli,
+/// normalize `mise run job --name` to inner task, and preserve `--help` after `--`.
+#[test]
+fn e2e_shell_normalization_sandbox_preview_job_help_and_toolchain_bins() {
+    use bottledeck::shell::{clean_error_preview, parse_command_tokens, tokenize_shell};
+
+    let agy_sandbox_err = "\
+Created At: 2026-12-03T00:31:31+01:00\n\
+Completed At: 2026-12-03T00:31:33+01:00\n\
+Command exited with code 1.\n\n\
+There were sandbox errors that may or may not be related to the failure. If you think the failure is because of running in the sandbox, you can run the command again with `BypassSandbox` set to true to request explicit user permission.\n\n\
+Command output:\n\
+[WARN] migrate: failed write: ~/.local/state/mise/incomplete-installs/.migrated\n\
+mise ERROR error parsing config file: ~/.quine/worktrees/quineos/wt/mise.toml\n\
+mise ERROR failed to ln -sf /Users/timur/.quine/worktrees/quineos/wt /Users/timur/.local/state/mise/trusted-configs/quineos-wt\n\
+mise ERROR Operation not permitted (os error 1)\n";
+
+    let cleaned = clean_error_preview(agy_sandbox_err);
+    assert!(cleaned.starts_with("[sandbox] "), "got: {cleaned}");
+    assert!(
+        cleaned.contains("trusted-configs") || cleaned.contains("incomplete-installs"),
+        "expected underlying mise error preserved, got: {cleaned}"
+    );
+    assert!(
+        !cleaned.contains("BypassSandbox"),
+        "boilerplate should be stripped, got: {cleaned}"
+    );
+
+    let parse = |cmd: &str| {
+        let toks = tokenize_shell(cmd);
+        parse_command_tokens(&toks, cmd).expect("parsed")
+    };
+
+    let bd = parse("/Users/timur/.local/bin/bottledeck sync");
+    assert!(!bd.is_repo_cli);
+    assert!(!bd.cmd_template.starts_with("./"));
+
+    let node = parse("/Users/timur/.local/share/mise/installs/node/24.22.3/bin/node -v");
+    assert!(!node.is_repo_cli);
+    assert!(!node.cmd_template.starts_with("./"));
+
+    let job_ui = parse(
+        "mise run job -- run --name dx287-artifact-panel-ui -- mise run ui:check --url http://127.0.0.1:4100",
+    );
+    assert_eq!(job_ui.cmd_template, "mise job:run:ui:check");
+
+    let job_help = parse("mise run job -- run --help");
+    assert_eq!(job_help.cmd_template, "mise run job run --help");
+
+    let verify_help = parse("mise run verify -- --help");
+    assert_eq!(verify_help.cmd_template, "mise run verify --help");
+
+    let pr_help = parse("mise run pr -- publish --help");
+    assert_eq!(pr_help.cmd_template, "mise run pr publish --help");
+
+    let plat_help = parse("mise run platform:preview -- --help");
+    assert_eq!(plat_help.cmd_template, "mise run platform:preview --help");
+}
+
+/// E2E 9: Cross-command sandbox EPERM/network failures and low-volume broken `--help`
+/// are surfaced in `analyze_repo`, `inspect`, and per-session `issues`.
+#[test]
+fn e2e_detects_sandbox_friction_and_broken_help_in_low_volume_window() {
+    use bottledeck::analyze::issues::track_issues;
+    use bottledeck::analyze::{analyze_repo, resolve_repo_selector};
+    use bottledeck::config::TimeRange;
+
+    let tmp = fixture_tmp();
+    let repo_dir = tmp.path().join("code/quineos");
+    init_git_repo(&repo_dir, "git@github.com:timuric/quineos.git");
+
+    let agy_root = tmp.path().join("agy");
+    let now = Utc::now().timestamp_millis();
+
+    let write_agy_session = |conv: &str, base_ts: i64, steps: &[(&str, &str)]| {
+        let logs = agy_root
+            .join("brain")
+            .join(conv)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let mut lines = vec![
+            serde_json::json!({
+                "type": "USER_INPUT",
+                "created_at": iso(base_ts),
+                "content": format!("Active Workspaces:\n- {}", repo_dir.display())
+            }),
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 0,
+                "created_at": iso(base_ts + 500),
+                "model": "gemini-4-neon-high",
+                "input_tokens": 100,
+                "cache_read_tokens": 0,
+                "output_tokens": 10,
+                "tool_calls": [
+                    { "name": "read_file", "args": { "Path": repo_dir.join("README.md").display().to_string() } }
+                ]
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": iso(base_ts + 700),
+                "content": "# test repo\n"
+            }),
+        ];
+        for (idx, (cmd, out)) in steps.iter().enumerate() {
+            let t = base_ts + ((idx as i64) + 1) * 2000;
+            lines.push(serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": (idx + 1) as i64,
+                "created_at": iso(t),
+                "model": "gemini-4-neon-high",
+                "input_tokens": 200,
+                "cache_read_tokens": 0,
+                "output_tokens": 30,
+                "tool_calls": [
+                    { "name": "run_command", "args": { "CommandLine": cmd } }
+                ]
+            }));
+            lines.push(serde_json::json!({
+                "type": "GENERIC",
+                "created_at": iso(t + 500),
+                "content": out
+            }));
+        }
+        fs::write(
+            logs.join("transcript_full.jsonl"),
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+    };
+
+    let sandbox_notice = "There were sandbox errors that may or may not be related to the failure. If you think the failure is because of running in the sandbox, you can run the command again with `BypassSandbox` set to true to request explicit user permission.";
+
+    write_agy_session(
+        "conv-sb-1",
+        now - 600_000,
+        &[
+            (
+                "mise run guide -- release",
+                &format!(
+                    "Command exited with code 1.\n\n{sandbox_notice}\n\nCommand output:\n[WARN] migrate: failed write: ~/.local/state/mise/incomplete-installs/.migrated\nmise ERROR failed to ln -sf /wt ~/.local/state/mise/trusted-configs/x\nmise ERROR Operation not permitted (os error 1)"
+                ),
+            ),
+            (
+                "mise run guide -- release",
+                "Command exited with code 0.\n\nCommand output:\nrelease guide",
+            ),
+            (
+                "mise run preview -- status preview-1",
+                "Command exited with code 1.\n\nCommand output:\nconnect EPERM /Users/timur/.local/state/quineos-previews/preview-1/control.sock",
+            ),
+            (
+                "node -e 'console.log(1)'",
+                &format!(
+                    "Command exited with code 127.\n\n{sandbox_notice}\n\nCommand output:\nzsh:1: operation not permitted: node"
+                ),
+            ),
+            (
+                "mise run pr -- status 305",
+                "Command exited with code 1.\n\nCommand output:\ngh pr failed: error connecting to api.github.com",
+            ),
+            (
+                "mise run platform:preview -- --help",
+                "Command exited with code 1.\n\nCommand output:\nError: listen EPERM: operation not permitted 127.0.0.1:8821",
+            ),
+        ],
+    );
+
+    write_agy_session(
+        "conv-sb-2",
+        now - 300_000,
+        &[
+            (
+                "mise run test:web",
+                &format!(
+                    "Command exited with code 1.\n\n{sandbox_notice}\n\nCommand output:\nmise ERROR error parsing config file: ~/.quine/worktrees/quineos/wt2/mise.toml\nmise ERROR failed to ln -sf /wt2 ~/.local/state/mise/trusted-configs/y\nmise ERROR Operation not permitted (os error 1)"
+                ),
+            ),
+            (
+                "mise run test:web",
+                "Command exited with code 0.\n\nCommand output:\nok",
+            ),
+            (
+                "mise run ci:prepare -- --revision HEAD",
+                "Command exited with code 1.\n\nCommand output:\nEPERM: operation not permitted, mkdir '/Users/timur/.local/state/quineos/ci/prepare-verify-lock'",
+            ),
+            (
+                "rg -n foo src/",
+                &format!(
+                    "Command exited with code 127.\n\n{sandbox_notice}\n\nCommand output:\nzsh:1: operation not permitted: rg"
+                ),
+            ),
+            (
+                "mise run pr -- status 306",
+                "Command exited with code 1.\n\nCommand output:\ngh pr failed: error connecting to api.github.com",
+            ),
+        ],
+    );
+
+    let db_path = tmp.path().join("ledger.db");
+    let mut conn = open_db(&db_path).unwrap();
+    let roots = AdapterRoots {
+        claude: vec![],
+        codex: vec![],
+        antigravity: vec![agy_root],
+        kimi: vec![],
+        spans: tmp.path().join("spans.jsonl"),
+    };
+    sync_all(&mut conn, &roots, false).unwrap();
+
+    let range = TimeRange::from_window(Some(7 * 86_400_000), "7d");
+    let repo_id = resolve_repo_selector(&conn, "timuric/quineos")
+        .unwrap()
+        .expect("repo resolved")
+        .0;
+    let report = analyze_repo(&conn, &repo_id, &range, 20).unwrap();
+
+    let all_opps: Vec<_> = report
+        .opportunities
+        .iter()
+        .chain(report.harness_overhead.iter())
+        .collect();
+
+    for expected_target in [
+        "mise trust/state-dir sandbox EPERM",
+        "state-dir/socket sandbox EPERM",
+        "sandbox binary/tool EPERM",
+        "sandbox network block",
+    ] {
+        assert!(
+            all_opps
+                .iter()
+                .any(|o| o.kind == "sandbox_friction" && o.target == expected_target),
+            "expected sandbox_friction:{expected_target} in {all_opps:#?}"
+        );
+    }
+
+    let help_opp = report
+        .opportunities
+        .iter()
+        .find(|o| o.kind == "cli_help_tax")
+        .expect("broken --help must trigger cli_help_tax even with 1 call");
+    assert!(
+        help_opp
+            .trace_proof
+            .iter()
+            .any(|p| p.contains("platform:preview")),
+        "expected platform:preview broken help in trace_proof: {:?}",
+        help_opp.trace_proof
+    );
+
+    let tracked = track_issues(&conn, &repo_id, &range).unwrap();
+    assert!(
+        tracked.issues.iter().any(|i| i.key
+            == "sandbox_friction:mise trust/state-dir sandbox EPERM"
+            && i.affected == 2
+            && i.exposed == 2),
+        "expected tracked mise sandbox issue: {:#?}",
+        tracked.issues
+    );
+}

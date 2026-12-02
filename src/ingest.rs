@@ -95,7 +95,8 @@ where
 /// written by an older parser then re-ingests every file once (tracked in `PRAGMA user_version`).
 /// 1: JSON tool results are judged by their error markers, not by error-sounding payload text.
 /// 2: Pre-truncation `raw_stdout_bytes`, `mise -C` global-flag normalization, `.quine/worktrees` cwd inference.
-pub const PARSER_VERSION: i64 = 2;
+/// 3: Unwrap Antigravity sandbox error previews, fix toolchain-bin classification, normalize mise job/help templates.
+pub const PARSER_VERSION: i64 = 3;
 
 pub fn sync_all(conn: &mut Connection, roots: &AdapterRoots, force: bool) -> Result<SyncStats> {
     let ledger_parser: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;

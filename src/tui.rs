@@ -1456,6 +1456,7 @@ fn harness_bar_lines(counts: &BTreeMap<String, usize>, bar_width: usize) -> Vec<
 fn human_problem(kind: &str) -> (&'static str, Color) {
     match kind {
         "broken_task_error_rate" => ("High fail rate", Color::Red),
+        "sandbox_friction" => ("Sandbox EPERM", Color::Red),
         "lossy_task_rebound" => ("Shell fallback", Color::Red),
         "flag_thrash" => ("Flag guessing", Color::Red),
         "tool_friction" => ("Tool errors", Color::Red),
@@ -1576,6 +1577,7 @@ fn insight_headline(o: &Opportunity) -> String {
         "cli_help_tax" => "Repeated --help lookups".to_string(),
         "orientation_tax" => "Heavy startup reads (turns 1–3)".to_string(),
         "broken_task_error_rate" => format!("Failing: {}", o.target),
+        "sandbox_friction" => format!("Sandbox: {}", o.target),
         "flag_thrash" => {
             if let Some((from, to)) = o.target.split_once(" -> ") {
                 format!("Retry: {from} → {to}")
@@ -1730,6 +1732,15 @@ fn insight_story(o: &Opportunity) -> Vec<String> {
             let rate = ev_f64(o, "error_rate").unwrap_or(0.0) * 100.0;
             vec![format!(
                 "Repo task `{}` failed on {errs} of {runs} runs ({rate:.0}% error rate, {who}).",
+                o.target
+            )]
+        }
+        "sandbox_friction" => {
+            let errs = ev_u64(o, "errors").unwrap_or(0);
+            let sess = ev_u64(o, "sessions").unwrap_or(0);
+            let retried = ev_u64(o, "retried_ok").unwrap_or(0);
+            vec![format!(
+                "Sandbox blocked `{}` {errs} times across {sess} sessions ({retried} retried and succeeded, {who}).",
                 o.target
             )]
         }
@@ -1908,6 +1919,10 @@ fn compact_opp_metric(o: &Opportunity) -> String {
             let errs = ev_u64(o, "errors").unwrap_or(0);
             let rate = ev_f64(o, "error_rate").unwrap_or(0.0) * 100.0;
             format!("{rate:.0}% err ({errs})")
+        }
+        "sandbox_friction" => {
+            let errs = ev_u64(o, "errors").unwrap_or(0);
+            format!("{errs} blocked")
         }
         "noisy_task_output" => {
             let eff = ev_u64(o, "effective_context_tokens").unwrap_or(0) as i64;
@@ -2301,6 +2316,7 @@ fn cost_family(kind: &str) -> CostFamily {
         | "context_pressure"
         | "low_cache_efficiency" => CostFamily::Context,
         "broken_task_error_rate"
+        | "sandbox_friction"
         | "lossy_task_rebound"
         | "flag_thrash"
         | "tool_friction"
@@ -2478,6 +2494,9 @@ fn problem_definition(kind: &str) -> &'static str {
             "A tool call fails or returns truncated output, so the agent retries or works around it."
         }
         "broken_task_error_rate" => "A repo command fails on a large share of its runs.",
+        "sandbox_friction" => {
+            "Commands fail on sandbox/permission/network blocks and often have to be retried outside the sandbox."
+        }
         "state_dir_bypass" => {
             "The agent reads a tool's state files directly instead of asking a CLI for the answer."
         }
@@ -2527,6 +2546,7 @@ fn current_value(o: &Opportunity) -> Option<String> {
         "state_dir_bypass" => ev_u64(o, "direct_reads").map(|v| format!("{v} direct reads")),
         "lossy_task_rebound" => pct("rebound_rate").map(|p| format!("{p} of runs fall back")),
         "broken_task_error_rate" => pct("error_rate").map(|p| format!("{p} of runs fail")),
+        "sandbox_friction" => ev_u64(o, "errors").map(|v| format!("{v} sandbox failures")),
         "tool_friction" => {
             if ev_u64(o, "errors").unwrap_or(0) >= 3 {
                 pct("error_rate").map(|p| format!("{p} of calls error"))

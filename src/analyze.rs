@@ -907,6 +907,78 @@ fn is_help_invocation(sp: &SpanRow) -> bool {
         || sp.raw_redacted.ends_with(" help")
 }
 
+fn classify_sandbox_error(sp: &SpanRow) -> Option<&'static str> {
+    if !sp.exit_code.is_some_and(|c| c != 0) {
+        return None;
+    }
+    let err = sp.stderr_preview.as_deref().unwrap_or("");
+    if err.trim().is_empty() {
+        return None;
+    }
+    let l = err.to_ascii_lowercase();
+    let is_mise = sp.cmd_bin == "mise" || l.contains("mise error") || l.contains("mise warn");
+    let has_eperm = l.contains("operation not permitted")
+        || l.contains("eperm")
+        || l.contains("permission denied");
+
+    // 1. mise trust / state-dir / sandbox tool-install failures
+    if is_mise
+        && (l.contains("trusted-configs")
+            || l.contains("incomplete-installs")
+            || (l.contains("error parsing config file") && has_eperm)
+            || (l.contains("failed to install tools")
+                && (has_eperm
+                    || l.contains("nodename nor servname")
+                    || l.contains("error sending request")
+                    || l.contains("create_dir_all"))))
+    {
+        return Some("mise trust/state-dir sandbox EPERM");
+    }
+
+    // 2. Local state-dir / socket / loopback-bind sandbox EPERM
+    if has_eperm
+        && (l.contains(".local/state")
+            || l.contains("control.sock")
+            || l.contains("listen eperm")
+            || (l.contains("mkdir") && l.contains("state/")))
+    {
+        return Some("state-dir/socket sandbox EPERM");
+    }
+
+    // 3. Sandbox network block (offline sandbox rejecting remote API/DNS calls)
+    if l.contains("error connecting to api.github.com")
+        || l.contains("could not resolve host")
+        || l.contains("nodename nor servname provided")
+        || l.contains("temporary failure in name resolution")
+        || l.contains("network is unreachable")
+        || (l.contains("error sending request") && l.contains("dns error"))
+    {
+        return Some("sandbox network block");
+    }
+
+    // 4. General sandbox / binary read-or-exec EPERM
+    let sandbox_tagged = l.starts_with("[sandbox]")
+        || l.contains("there were sandbox errors")
+        || l.contains("bypasssandbox");
+    if l.contains("sandbox(denied")
+        || l.contains("operation not permitted:")
+        || l.contains("operation not permitted (os error 1)")
+        || (sandbox_tagged
+            && (has_eperm
+                || sp.exit_code == Some(127)
+                || l.contains("failed to create")
+                || l.contains("sandbox error")
+                || l.contains("not found")
+                || l.contains("unable to read")
+                || l.contains("unable to access")
+                || l.contains("cannot access")))
+    {
+        return Some("sandbox binary/tool EPERM");
+    }
+
+    None
+}
+
 fn is_generic_git_read(tpl: &str) -> bool {
     tpl.starts_with("git status")
         || tpl.starts_with("git diff")
@@ -2336,6 +2408,138 @@ pub fn analyze_repo(
         }
     }
 
+    // H2. Systemic Sandbox & Environment Permission Friction (cross-command EPERM / trust / network blocks)
+    {
+        struct SandboxAcc {
+            errors: usize,
+            retried_ok: usize,
+            sessions: HashSet<String>,
+            by_cmd: HashMap<String, usize>,
+            by_harness: BTreeMap<String, usize>,
+            samples: Vec<String>,
+            seen_samples: HashSet<String>,
+        }
+        let mut by_bucket: BTreeMap<&'static str, SandboxAcc> = BTreeMap::new();
+        for (idx, sp) in spans.iter().enumerate() {
+            let Some(bucket) = classify_sandbox_error(sp) else {
+                continue;
+            };
+            let retried_ok = spans
+                .iter()
+                .skip(idx + 1)
+                .take(4)
+                .take_while(|nx| nx.session_id == sp.session_id && nx.turn_idx - sp.turn_idx <= 2)
+                .any(|nx| nx.cmd_bin == sp.cmd_bin && nx.exit_code == Some(0));
+            let acc = by_bucket.entry(bucket).or_insert_with(|| SandboxAcc {
+                errors: 0,
+                retried_ok: 0,
+                sessions: HashSet::new(),
+                by_cmd: HashMap::new(),
+                by_harness: BTreeMap::new(),
+                samples: Vec::new(),
+                seen_samples: HashSet::new(),
+            });
+            acc.errors += 1;
+            if retried_ok {
+                acc.retried_ok += 1;
+            }
+            if let Some(sid) = &sp.session_id {
+                acc.sessions.insert(sid.clone());
+            }
+            *acc.by_cmd.entry(sp.cmd_template.clone()).or_insert(0) += 1;
+            *acc.by_harness
+                .entry(harness_key(sp.agent_kind.as_deref()))
+                .or_insert(0) += 1;
+            if acc.samples.len() < 3 {
+                let err_clean = sp
+                    .stderr_preview
+                    .as_deref()
+                    .map(clean_error_preview)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default();
+                let dedup_key = format!("{}::{}", sp.cmd_template, truncate(&err_clean, 48));
+                if acc.seen_samples.insert(dedup_key) {
+                    acc.samples.push(format!(
+                        "t{}: `{}` (exit={}{})",
+                        sp.turn_idx,
+                        truncate(&sp.raw_redacted, 70),
+                        sp.exit_code.unwrap_or(1),
+                        if err_clean.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", truncate(&err_clean, 90))
+                        }
+                    ));
+                }
+            }
+        }
+
+        for (bucket, acc) in by_bucket {
+            if acc.errors < 2 || (acc.sessions.len() < 2 && acc.errors < 3) {
+                continue;
+            }
+            let mut top_cmds: Vec<(String, usize)> = acc.by_cmd.into_iter().collect();
+            top_cmds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let top_list: Vec<String> = top_cmds
+                .into_iter()
+                .take(5)
+                .map(|(k, v)| format!("{k} ({v}x)"))
+                .collect();
+            let (scope, fix_target, suggested_action) = match bucket {
+                "mise trust/state-dir sandbox EPERM" => (
+                    "repo".to_string(),
+                    task_target.clone(),
+                    "mise failed writing trust/state files inside sandboxed worktrees — pre-trust worktrees outside the sandbox, set a writable MISE_STATE_DIR fallback, and ensure ~/.local/share/mise is readable.".to_string(),
+                ),
+                "state-dir/socket sandbox EPERM" => (
+                    "repo".to_string(),
+                    task_target.clone(),
+                    "Repo CLI commands hit sandbox EPERM on local state/socket paths — allow or relocate state-dir paths for sandboxed runs, or document escalation requirements.".to_string(),
+                ),
+                "sandbox network block" => (
+                    "harness".to_string(),
+                    "Sandbox network / command escalation".to_string(),
+                    "Network-dependent CLI commands failed inside an offline sandbox before retrying — escalate or allow network access upfront for remote API commands.".to_string(),
+                ),
+                _ => (
+                    "harness".to_string(),
+                    "Sandbox / shell environment".to_string(),
+                    "Sandboxed commands hit EPERM reading/executing binaries (e.g. ~/.local/share/mise shims) — allow read access to toolchain directories or escalate upfront.".to_string(),
+                ),
+            };
+            let retry_pct = acc.retried_ok as f64 / acc.errors.max(1) as f64;
+            let mut ev = BTreeMap::new();
+            ev.insert("errors".into(), serde_json::json!(acc.errors));
+            ev.insert("sessions".into(), serde_json::json!(acc.sessions.len()));
+            ev.insert("retried_ok".into(), serde_json::json!(acc.retried_ok));
+            ev.insert("retry_ok_rate".into(), serde_json::json!(round3(retry_pct)));
+            ev.insert("top_cmds".into(), serde_json::json!(top_list));
+            let hs = format_harness_breakdown(&acc.by_harness);
+            let mut proof = vec![format!("Affected commands: {}", top_list.join(", "))];
+            proof.extend(acc.samples);
+            raw_opps.push(Opportunity {
+                id: String::new(),
+                scope,
+                kind: "sandbox_friction".to_string(),
+                fix_target,
+                target: bucket.to_string(),
+                score: (acc.errors as i64) * 7500 + (acc.sessions.len() as i64) * 5000,
+                impact_summary: format!(
+                    "{} sandbox failures across {} sessions ({} retried & succeeded)",
+                    acc.errors,
+                    acc.sessions.len(),
+                    acc.retried_ok
+                ),
+                by_harness: acc.by_harness,
+                harness_summary: hs,
+                evidence: ev,
+                trace_proof: proof,
+                suggested_action,
+                acceptance_metric: format!("sandbox failures for \"{bucket}\" drop to 0"),
+            });
+        }
+    }
+
     // I. Output Banner / Pipe-Stripping Friction (repo CLI commands frequently piped into grep -v / sed / tail / jq)
     let mut total_cli_piped = 0usize;
     let mut piped_cli_breakdown: Vec<(String, usize, usize, String)> = Vec::new();
@@ -2416,13 +2620,13 @@ pub fn analyze_repo(
         .iter()
         .filter(|s| s.is_repo_cli && is_help_invocation(s))
         .collect();
-    if help_spans.len() >= 10 {
+    let broken_helps: Vec<&SpanRow> = help_spans
+        .iter()
+        .copied()
+        .filter(|s| s.exit_code.is_some_and(|c| c != 0))
+        .collect();
+    if help_spans.len() >= 10 || !broken_helps.is_empty() {
         let help_toks: i64 = help_spans.iter().map(|s| s.stdout_tokens).sum();
-        let broken_helps: Vec<&SpanRow> = help_spans
-            .iter()
-            .copied()
-            .filter(|s| s.exit_code.is_some_and(|c| c != 0))
-            .collect();
         let mut by_help_cmd: HashMap<String, usize> = HashMap::new();
         let mut help_by_harness: BTreeMap<String, usize> = BTreeMap::new();
         for s in &help_spans {
@@ -2447,7 +2651,11 @@ pub fn analyze_repo(
         ev.insert("help_stdout_tokens".into(), serde_json::json!(help_toks));
         ev.insert("top_help_cmds".into(), serde_json::json!(top_list));
         let mut proof = vec![format!("Top help lookups: {}", top_list.join(", "))];
-        if let Some(bh) = broken_helps.first() {
+        let mut seen_broken = HashSet::new();
+        for bh in &broken_helps {
+            if !seen_broken.insert(bh.cmd_template.clone()) {
+                continue;
+            }
             let clean_err = bh
                 .stderr_preview
                 .as_deref()
@@ -2459,9 +2667,12 @@ pub fn analyze_repo(
                 bh.exit_code.unwrap_or(1),
                 clean_err
                     .as_deref()
-                    .map(|e| format!(": {}", truncate(e, 60)))
+                    .map(|e| format!(": {}", truncate(e, 80)))
                     .unwrap_or_default()
             ));
+            if seen_broken.len() >= 3 {
+                break;
+            }
         }
         let help_hs = format_harness_breakdown(&help_by_harness);
         raw_opps.push(Opportunity {
@@ -3793,6 +4004,9 @@ pub fn match_finding_samples(
             }
             Some("output_filtering_tax") => sp.is_repo_cli && sp.piped_filter.is_some(),
             Some("cli_help_tax") => sp.is_repo_cli && is_help_invocation(sp),
+            Some("sandbox_friction") => {
+                classify_sandbox_error(sp).is_some_and(|b| b == target_match)
+            }
             Some("missing_composite_task") => next.is_some_and(|nx| {
                 format!("{} -> {}", sp.cmd_template, nx.cmd_template) == target_match
             }),

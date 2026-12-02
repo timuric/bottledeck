@@ -17,8 +17,8 @@
 
 use super::{
     ReadRow, SESSION_SELECT_COLS, SPAN_SELECT_COLS, SessionRow, SpanRow, analyze_repo,
-    dedup_wrap_spans, harness_key, is_actual_polling_cmd, is_help_invocation,
-    is_normal_vcs_workflow_cmd, map_session_row, map_span_row, percentile_i64,
+    classify_sandbox_error, dedup_wrap_spans, harness_key, is_actual_polling_cmd,
+    is_help_invocation, is_normal_vcs_workflow_cmd, map_session_row, map_span_row, percentile_i64,
 };
 use crate::config::TimeRange;
 use anyhow::Result;
@@ -227,6 +227,7 @@ pub fn is_session_trackable(kind: &str) -> bool {
             | "lossy_task_rebound"
             | "flag_thrash"
             | "broken_task_error_rate"
+            | "sandbox_friction"
             | "output_filtering_tax"
             | "cli_help_tax"
             | "state_dir_bypass"
@@ -599,6 +600,26 @@ fn observe(kind: &str, target: &str, sd: &SessionData) -> Option<Obs> {
             let failed: Vec<&&SpanRow> = runs
                 .iter()
                 .filter(|s| s.exit_code.is_some_and(|c| c != 0))
+                .collect();
+            obs(
+                failed.len(),
+                1,
+                failed.iter().map(|s| s.stdout_tokens).sum(),
+                failed.iter().filter_map(|s| s.duration_ms).sum(),
+            )
+        }
+        "sandbox_friction" => {
+            let exposed = if target.starts_with("mise ") {
+                spans.iter().any(|s| s.cmd_bin == "mise")
+            } else {
+                !spans.is_empty()
+            };
+            if !exposed {
+                return None;
+            }
+            let failed: Vec<&SpanRow> = spans
+                .iter()
+                .filter(|s| classify_sandbox_error(s) == Some(target))
                 .collect();
             obs(
                 failed.len(),
