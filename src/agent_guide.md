@@ -26,7 +26,7 @@ Everything is local and read-only, except `bottledeck mark`, which records fix m
 
 ## Time scoping
 
-These flags work on report, inspect, issues, commands, errors, bypasses, patterns,
+These flags work on report, tool, inspect, issues, commands, errors, bypasses, patterns,
 sessions, sequences, tools and repos:
 
 | Flag | Meaning |
@@ -51,6 +51,7 @@ restricts every table to that harness's sessions, and report headers show it (`3
 | :--- | :--- |
 | Which repos have data? | `repos --format json` |
 | What costs agents most here? | `report --repo R` (`--format prompt` for a full bundle) |
+| Deep-dive on one CLI or MCP tool (time, tokens, errors, polling, pipes, sandbox) | `tool <TOOL> --repo R` (or `tool <TOOL> --all`; alias: `report --tool <TOOL>`) |
 | Show raw evidence for a finding | `inspect opp-3 --repo R <same time flags>` (also takes a command template or an issue key) |
 | Did my fix work? Is the issue still happening? | `issues --repo R` / `issues <key> --repo R` |
 | Record when a fix landed | `mark <key> --at <commit> --note "…" --repo R` |

@@ -221,6 +221,7 @@ Each issue also shows a per-harness verdict and an affected/exposed breakdown pe
 ### 4. Deep inspection
 
 ```sh
+bottledeck tool mise --repo .                            # Deep-dive on one CLI/MCP tool (time, tokens, errors, polling, pipes)
 bottledeck inspect opp-1 --repo . --samples 5            # Redacted traces for opp-N/h-N, an issue key, or a command
 bottledeck patterns --repo .                             # Pareto split, motifs, burst storms, drift, harness gaps
 bottledeck sequences --repo . --min-len 3 --min-sessions 2  # Repeating multi-step command workflows

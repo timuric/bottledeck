@@ -3,6 +3,7 @@ use bottledeck::analyze::issues::{
     add_marker, format_issues_report, list_markers, pick_issue_key, remove_marker,
     resolve_issue_ref, track_issues,
 };
+use bottledeck::analyze::tool_report::{analyze_tool, format_tool_report};
 use bottledeck::analyze::{
     analyze_fleet, analyze_repo, diff_repo, format_compact, inspect_finding, list_repos,
     query_bypasses, query_commands, query_errors, resolve_repo_selector, resolve_time_point,
@@ -98,6 +99,9 @@ enum Commands {
         /// Repo: `.`, a path, owner/name, repo_id, or unique substring (see `bottledeck repos`)
         #[arg(long)]
         repo: Option<String>,
+        /// Focus the report on a single CLI or MCP tool (same as `bottledeck tool <TOOL>`)
+        #[arg(long)]
+        tool: Option<String>,
         /// Trailing window: 24h, 7d, 2w, 30d, all [default: 14d, or all when --since/--until is set]
         #[arg(long)]
         window: Option<String>,
@@ -384,6 +388,38 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
         #[arg(long, default_value = "md", value_parser = ["md", "json"])]
+        format: String,
+        /// Only sessions from one harness, e.g. to compare like with like across a fix
+        #[arg(long, value_parser = ["claude-code", "codex", "antigravity", "kimi"])]
+        harness: Option<String>,
+        /// Skip the transcript sync before querying (sync once, then pass this)
+        #[arg(long)]
+        no_sync: bool,
+    },
+    /// Deep-dive report for a specific CLI or MCP tool (time, tokens/bloat, errors, sandbox friction, polling/repeat patterns, pipes, help)
+    Tool {
+        /// Tool binary, command prefix, or MCP/tool name (e.g. `mise`, `git`, `cargo`, `mise run`, `quineos`)
+        tool: String,
+        /// Analyze this tool across all repositories instead of one repo
+        #[arg(long)]
+        all: bool,
+        /// Repo: `.`, a path, owner/name, repo_id, or unique substring (see `bottledeck repos`)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Trailing window: 24h, 7d, 2w, 30d, all [default: 14d, or all when --since/--until is set]
+        #[arg(long)]
+        window: Option<String>,
+        /// Only sessions that started at or after this ISO date, relative duration (48h), or git commit/ref; no trailing window unless --window is given
+        #[arg(long)]
+        since: Option<String>,
+        /// Only sessions that started strictly before this point (same formats); without --since/--window it covers all earlier history
+        #[arg(long)]
+        until: Option<String>,
+        /// Maximum rows per table
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// md: readable; llm: compact YAML brief; json: full data
+        #[arg(long, default_value = "md", value_parser = ["md", "llm", "json"])]
         format: String,
         /// Only sessions from one harness, e.g. to compare like with like across a fix
         #[arg(long, value_parser = ["claude-code", "codex", "antigravity", "kimi"])]
@@ -717,6 +753,7 @@ fn run() -> Result<ExitCode> {
         Some(Commands::Report {
             all,
             repo,
+            tool,
             window,
             since,
             until,
@@ -731,6 +768,35 @@ fn run() -> Result<ExitCode> {
             }
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
+            }
+            if let Some(tool_query) = tool {
+                let (repo_id, cwd) = if all {
+                    (None, std::env::current_dir()?)
+                } else {
+                    let sel = repo.as_deref().unwrap_or(".");
+                    let Some((rid, _)) = resolve_repo_selector(&conn, sel)? else {
+                        eprintln!("{}", no_repo_msg(sel));
+                        return Ok(ExitCode::FAILURE);
+                    };
+                    (Some(rid), fallback_cwd_for_repo(Some(sel))?)
+                };
+                let range = resolve_time_range(
+                    &conn,
+                    window.as_deref(),
+                    since.as_deref(),
+                    until.as_deref(),
+                    repo_id.as_deref(),
+                    &cwd,
+                )?;
+                let range = with_harness(range, harness.as_deref());
+                let rep = analyze_tool(&conn, repo_id.as_deref(), &tool_query, &range, 10)?;
+                let fmt = if format == "prompt" {
+                    "md"
+                } else {
+                    format.as_str()
+                };
+                println!("{}", format_tool_report(&rep, fmt));
+                return Ok(ExitCode::SUCCESS);
             }
             if all || repo.is_none() {
                 let cwd = std::env::current_dir()?;
@@ -1040,6 +1106,48 @@ fn run() -> Result<ExitCode> {
                 "{}",
                 format_sequences_report(&repo_name, min_len, max_len, &sort, &rows, &format)
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Commands::Tool {
+            tool,
+            all,
+            repo,
+            window,
+            since,
+            until,
+            limit,
+            format,
+            harness,
+            no_sync,
+        }) => {
+            let mut conn = open_db(&db_path())?;
+            if !no_sync {
+                sync_all(&mut conn, &roots, false)?;
+            }
+            if let Some(h) = &harness {
+                apply_harness_filter(&conn, h)?;
+            }
+            let (repo_id, cwd) = if all {
+                (None, std::env::current_dir()?)
+            } else {
+                let sel = repo.as_deref().unwrap_or(".");
+                let Some((rid, _)) = resolve_repo_selector(&conn, sel)? else {
+                    eprintln!("{}", no_repo_msg(sel));
+                    return Ok(ExitCode::FAILURE);
+                };
+                (Some(rid), fallback_cwd_for_repo(Some(sel))?)
+            };
+            let range = resolve_time_range(
+                &conn,
+                window.as_deref(),
+                since.as_deref(),
+                until.as_deref(),
+                repo_id.as_deref(),
+                &cwd,
+            )?;
+            let range = with_harness(range, harness.as_deref());
+            let rep = analyze_tool(&conn, repo_id.as_deref(), &tool, &range, limit)?;
+            println!("{}", format_tool_report(&rep, &format));
             Ok(ExitCode::SUCCESS)
         }
         Some(Commands::Tools {

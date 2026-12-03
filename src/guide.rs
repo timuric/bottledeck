@@ -136,6 +136,7 @@ mod tests {
     fn guide_mentions_every_query_command() {
         for cmd in [
             "report",
+            "tool",
             "inspect",
             "issues",
             "mark",

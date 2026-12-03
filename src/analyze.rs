@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub mod issues;
+pub mod tool_report;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RepoSummary {
