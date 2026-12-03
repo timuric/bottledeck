@@ -1,26 +1,26 @@
 class Bottledeck < Formula
   desc "Zero-touch multi-harness telemetry, Ratatui dashboard, and bottleneck analyzer for coding agents"
   homepage "https://github.com/timuric/bottledeck"
-  version "0.5.0"
+  version "0.6.0"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/timuric/bottledeck/releases/download/v0.5.0/bottledeck-v0.5.0-aarch64-apple-darwin.tar.gz"
-      sha256 "1749af5c627c258fc692c8171d5bd31672128384177eea81f164dc1a34177509"
+      url "https://github.com/timuric/bottledeck/releases/download/v0.6.0/bottledeck-v0.6.0-aarch64-apple-darwin.tar.gz"
+      sha256 "4c04009c22e91592c99cda3805fdd497c86c7f9e3775bd2c2c2a2cc911fc2fdb"
     else
-      url "https://github.com/timuric/bottledeck/releases/download/v0.5.0/bottledeck-v0.5.0-x86_64-apple-darwin.tar.gz"
-      sha256 "9eccdd375fdd47570e25a34579eb0f401770df1bc4c5608c7c3b30f919c98ff8"
+      url "https://github.com/timuric/bottledeck/releases/download/v0.6.0/bottledeck-v0.6.0-x86_64-apple-darwin.tar.gz"
+      sha256 "b7f018e04f6df3e21a78bca4299621e7805a307f92154cfb3eda38e3e67d450e"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/timuric/bottledeck/releases/download/v0.5.0/bottledeck-v0.5.0-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "5593a3387988689669ad917995c46e6a2eafa459473da19fcff6155b89abc343"
+      url "https://github.com/timuric/bottledeck/releases/download/v0.6.0/bottledeck-v0.6.0-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "e344309de1fef43080133e6fd3136cb3cd1d3cb2037045f9fd1480c9b023e79a"
     else
-      url "https://github.com/timuric/bottledeck/releases/download/v0.5.0/bottledeck-v0.5.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "fed767fcbaee37e10e2c6abeabce78fb7e167f715d7f4636c4e14447beb30d24"
+      url "https://github.com/timuric/bottledeck/releases/download/v0.6.0/bottledeck-v0.6.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "b3f86d0434ca9d43e10a3540ffbadd48f3c40e8f8142d85ed97f39e06fbf697f"
     end
   end
 
