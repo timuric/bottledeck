@@ -347,14 +347,8 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         && !parent.as_os_str().is_empty()
         && !parent.is_dir()
     {
-        match fs::create_dir_all(parent) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("failed to create state dir {}", parent.display()));
-            }
-        }
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create state dir {}", parent.display()))?;
     }
     let conn = Connection::open(path)
         .with_context(|| format!("failed to open SQLite ledger at {}", path.display()))?;
@@ -434,25 +428,18 @@ fn sqlite_immutable_ro_uri(path: &Path) -> String {
 /// schema migrations). Falls back to SQLite `immutable=1` URI mode when the state directory is
 /// read-only (e.g. inside an agent sandbox where creating `-shm` fails with SQLite error 8/14).
 pub fn open_db_readonly(path: &Path) -> Result<Connection> {
-    let configure = |conn: &Connection| -> rusqlite::Result<()> {
-        // Keep `main` strictly read-only via SQLITE_OPEN_READ_ONLY (do not set `query_only = ON`
-        // so `apply_harness_filter` can still create in-memory TEMP views).
-        conn.execute_batch(
-            "PRAGMA temp_store = MEMORY;
-             PRAGMA busy_timeout = 5000;",
-        )?;
-        // Probe schema read so WAL `-shm` permission failures trigger the immutable fallback now.
-        match conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| {
-            r.get::<_, i64>(0)
-        }) {
-            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(()),
-            Err(e) => Err(e),
-        }
-    };
-
+    // Keep `main` strictly read-only via SQLITE_OPEN_READ_ONLY (do not set `query_only = ON`
+    // so `apply_harness_filter` can still create in-memory TEMP views).
+    const RO_PRAGMAS: &str = "PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 5000;";
     let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     if let Ok(conn) = Connection::open_with_flags(path, ro_flags)
-        && configure(&conn).is_ok()
+        && conn.execute_batch(RO_PRAGMAS).is_ok()
+        && matches!(
+            conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| {
+                r.get::<_, i64>(0)
+            }),
+            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows)
+        )
     {
         return Ok(conn);
     }
@@ -467,10 +454,7 @@ pub fn open_db_readonly(path: &Path) -> Result<Connection> {
             path.display()
         )
     })?;
-    conn.execute_batch(
-        "PRAGMA temp_store = MEMORY;
-         PRAGMA busy_timeout = 5000;",
-    )?;
+    conn.execute_batch(RO_PRAGMAS)?;
     Ok(conn)
 }
 

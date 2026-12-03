@@ -3650,12 +3650,8 @@ fn inspect_one_from_report(
     matched.truncate(samples);
     for s in &mut matched {
         s.raw_redacted = truncate(&s.raw_redacted, 400);
-        if let Some(err) = s.stderr_preview.take() {
-            s.stderr_preview = Some(truncate(&err, 300));
-        }
-        if let Some(nx) = s.next_cmd.take() {
-            s.next_cmd = Some(truncate(&nx, 240));
-        }
+        s.stderr_preview = s.stderr_preview.as_deref().map(|err| truncate(err, 300));
+        s.next_cmd = s.next_cmd.as_deref().map(|nx| truncate(nx, 240));
     }
     Ok(InspectResult {
         repo_id: repo_id.to_string(),
