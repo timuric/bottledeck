@@ -3619,14 +3619,14 @@ pub fn analyze_repo(
     })
 }
 
-pub fn inspect_finding(
+fn inspect_one_from_report(
     conn: &Connection,
     repo_id: &str,
+    report: &RepoReport,
     query: &str,
     range: &TimeRange,
     samples: usize,
 ) -> Result<InspectResult> {
-    let report = analyze_repo(conn, repo_id, range, 20)?;
     let opp = report
         .opportunities
         .iter()
@@ -3643,18 +3643,59 @@ pub fn inspect_finding(
         })
         .cloned();
     let mut matched = match_finding_samples(conn, repo_id, opp.as_ref(), query, range)?;
-    let context = crate::context::build_finding_context(conn, opp.as_ref(), &matched, 12)?;
+    let max_episodes = samples.clamp(1, 6);
+    let context =
+        crate::context::build_finding_context(conn, opp.as_ref(), &matched, max_episodes)?;
     let total = matched.len();
     matched.truncate(samples);
+    for s in &mut matched {
+        s.raw_redacted = truncate(&s.raw_redacted, 400);
+        if let Some(err) = s.stderr_preview.take() {
+            s.stderr_preview = Some(truncate(&err, 300));
+        }
+        if let Some(nx) = s.next_cmd.take() {
+            s.next_cmd = Some(truncate(&nx, 240));
+        }
+    }
     Ok(InspectResult {
         repo_id: repo_id.to_string(),
-        repo_name: report.repo_name,
+        repo_name: report.repo_name.clone(),
         query: query.to_string(),
         opportunity: opp,
         total_matching_spans: total,
         samples: matched,
         context,
     })
+}
+
+pub fn inspect_finding(
+    conn: &Connection,
+    repo_id: &str,
+    query: &str,
+    range: &TimeRange,
+    samples: usize,
+) -> Result<InspectResult> {
+    let report = analyze_repo(conn, repo_id, range, 20)?;
+    inspect_one_from_report(conn, repo_id, &report, query, range, samples)
+}
+
+/// Inspect one or more findings/templates in a single pass of `analyze_repo` so batching
+/// `bottledeck inspect opp-1 opp-2 opp-3` avoids repeating repo analysis N times.
+pub fn inspect_findings(
+    conn: &Connection,
+    repo_id: &str,
+    queries: &[String],
+    range: &TimeRange,
+    samples: usize,
+) -> Result<Vec<InspectResult>> {
+    let report = analyze_repo(conn, repo_id, range, 20)?;
+    let mut out = Vec::with_capacity(queries.len());
+    for q in queries {
+        out.push(inspect_one_from_report(
+            conn, repo_id, &report, q, range, samples,
+        )?);
+    }
+    Ok(out)
 }
 
 /// Every trace occurrence (command span, tool call, file read or session) that backs a finding,

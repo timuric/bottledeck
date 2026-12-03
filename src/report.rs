@@ -1077,6 +1077,20 @@ pub fn format_diff_report(diff: &DiffReport, format: &str) -> String {
     lines.join("\n")
 }
 
+pub fn format_inspect_reports(results: &[InspectResult], format: &str) -> String {
+    if results.len() == 1 {
+        return format_inspect_report(&results[0], format);
+    }
+    if format == "json" {
+        return serde_json::to_string_pretty(results).unwrap_or_default();
+    }
+    results
+        .iter()
+        .map(|r| format_inspect_report(r, format))
+        .collect::<Vec<_>>()
+        .join("\n---\n\n")
+}
+
 pub fn format_inspect_report(res: &InspectResult, format: &str) -> String {
     if format == "json" {
         return serde_json::to_string_pretty(res).unwrap_or_default();

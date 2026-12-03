@@ -222,7 +222,7 @@ Each issue also shows a per-harness verdict and an affected/exposed breakdown pe
 
 ```sh
 bottledeck tool mise --repo .                            # Deep-dive on one CLI/MCP tool (time, tokens, errors, polling, pipes)
-bottledeck inspect opp-1 --repo . --samples 5            # Redacted traces for opp-N/h-N, an issue key, or a command
+bottledeck inspect opp-1 opp-2 --repo . --samples 5      # Batch redacted traces for opp-N/h-N, issue keys, or commands in one pass
 bottledeck patterns --repo .                             # Pareto split, motifs, burst storms, drift, harness gaps
 bottledeck sequences --repo . --min-len 3 --min-sessions 2  # Repeating multi-step command workflows
 bottledeck tools --repo . --mcp-only                     # MCP & non-shell tool errors, sizes, truncation (+ totals)

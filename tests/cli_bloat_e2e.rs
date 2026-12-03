@@ -975,3 +975,175 @@ fn e2e_detects_sandbox_friction_and_broken_help_in_low_volume_window() {
         tracked.issues
     );
 }
+
+/// E2E 8: Read-only `--no-sync` queries on a locked state dir, `issues --limit`, and
+/// multi-target batched `inspect opp-1 opp-2`.
+#[cfg(unix)]
+#[test]
+fn e2e_readonly_no_sync_issues_limit_and_batched_inspect() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = fixture_tmp();
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    let repo_dir = home.join("code/ergo");
+    init_git_repo(&repo_dir, "git@github.com:acme/ergo.git");
+
+    // Seed two Antigravity sessions with two distinct trackable issues (sandbox + noisy output)
+    let now = Utc::now().timestamp_millis();
+    let big_body = "x".repeat(40_000);
+    for (idx, cid) in ["ergo-1", "ergo-2"].iter().enumerate() {
+        let base_ts = now - 600_000 + idx as i64 * 120_000;
+        let logs = home.join(format!(
+            ".gemini/antigravity-cli/brain/{cid}/.system_generated/logs"
+        ));
+        fs::create_dir_all(&logs).unwrap();
+        let lines = [
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 0,
+                "created_at": iso(base_ts),
+                "model": "gemini-4-neon-high",
+                "input_tokens": 100,
+                "cache_read_tokens": 0,
+                "output_tokens": 10,
+                "tool_calls": [
+                    { "name": "read_file", "args": { "Path": repo_dir.join("README.md").display().to_string() } }
+                ]
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": iso(base_ts + 300),
+                "content": "# test repo\n"
+            }),
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "created_at": iso(base_ts + 2_000),
+                "model": "gemini-4-neon-high",
+                "input_tokens": 200,
+                "cache_read_tokens": 0,
+                "output_tokens": 30,
+                "tool_calls": [
+                    { "name": "run_command", "args": { "CommandLine": "mise run pr -- status 10" } }
+                ]
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": iso(base_ts + 2_500),
+                "content": "Command exited with code 1.\n\nCommand output:\nmise ERROR failed to ln -sf /tmp/a ~/.local/state/mise/trusted-configs/x\nmise ERROR Operation not permitted (os error 1)\n"
+            }),
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 2,
+                "created_at": iso(base_ts + 5_000),
+                "model": "gemini-4-neon-high",
+                "input_tokens": 250,
+                "cache_read_tokens": 0,
+                "output_tokens": 30,
+                "tool_calls": [
+                    { "name": "run_command", "args": { "CommandLine": "mise run storybook:build" } }
+                ]
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": iso(base_ts + 5_500),
+                "content": format!("The tool's output was truncated due to being too long.\nCommand exited with code 0.\n\nCommand output:\n{big_body}\n")
+            }),
+        ];
+        fs::write(
+            logs.join("transcript_full.jsonl"),
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+    }
+
+    let (ok, sync_out, err) = run_bd(&home, &state_dir, &["sync"]);
+    assert!(ok, "sync failed: {err}\n{sync_out}");
+
+    // Lock state_dir and ledger.db read-only to simulate a read-only agent sandbox.
+    let db_file = state_dir.join("ledger.db");
+    fs::set_permissions(&db_file, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let report_res = run_bd(
+        &home,
+        &state_dir,
+        &[
+            "report",
+            "--repo",
+            "acme/ergo",
+            "--window",
+            "all",
+            "--format",
+            "llm",
+            "--no-sync",
+        ],
+    );
+    let inspect_res = run_bd(
+        &home,
+        &state_dir,
+        &[
+            "inspect",
+            "opp-1",
+            "opp-2",
+            "--repo",
+            "acme/ergo",
+            "--window",
+            "all",
+            "--format",
+            "json",
+            "--no-sync",
+        ],
+    );
+    let issues_res = run_bd(
+        &home,
+        &state_dir,
+        &[
+            "issues",
+            "--repo",
+            "acme/ergo",
+            "--window",
+            "all",
+            "--limit",
+            "1",
+            "--no-sync",
+        ],
+    );
+
+    // Restore permissions before asserting so cleanup always succeeds.
+    let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&db_file, fs::Permissions::from_mode(0o644));
+
+    let (ok, rep_out, rep_err) = report_res;
+    assert!(
+        ok,
+        "read-only report --no-sync failed: {rep_err}\n{rep_out}"
+    );
+    assert!(rep_out.contains("acme/ergo"));
+
+    let (ok, insp_out, insp_err) = inspect_res;
+    assert!(
+        ok,
+        "batched read-only inspect failed: {insp_err}\n{insp_out}"
+    );
+    let arr: Vec<Value> =
+        serde_json::from_str(&insp_out).expect("expected JSON array for 2 targets");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["query"], "opp-1");
+    assert_eq!(arr[1]["query"], "opp-2");
+
+    let (ok, iss_out, iss_err) = issues_res;
+    assert!(
+        ok,
+        "read-only issues --limit 1 failed: {iss_err}\n{iss_out}"
+    );
+    assert!(
+        iss_out.contains("Showing top 1 of"),
+        "expected limit footer in issues output:\n{iss_out}"
+    );
+}

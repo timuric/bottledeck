@@ -5,11 +5,13 @@ use bottledeck::analyze::issues::{
 };
 use bottledeck::analyze::tool_report::{analyze_tool, format_tool_report};
 use bottledeck::analyze::{
-    analyze_fleet, analyze_repo, diff_repo, format_compact, inspect_finding, list_repos,
+    analyze_fleet, analyze_repo, diff_repo, format_compact, inspect_findings, list_repos,
     query_bypasses, query_commands, query_errors, resolve_repo_selector, resolve_time_point,
     resolve_time_range,
 };
-use bottledeck::config::{TimeRange, adapter_roots, db_path, parse_window_ms, state_dir};
+use bottledeck::config::{
+    AdapterRoots, TimeRange, adapter_roots, db_path, parse_window_ms, state_dir,
+};
 
 /// Tag a time range's label with the harness filter so report headers say what was included.
 fn with_harness(mut range: TimeRange, harness: Option<&str>) -> TimeRange {
@@ -18,7 +20,7 @@ fn with_harness(mut range: TimeRange, harness: Option<&str>) -> TimeRange {
     }
     range
 }
-use bottledeck::db::{apply_harness_filter, open_db};
+use bottledeck::db::{apply_harness_filter, open_db, open_db_readonly};
 use bottledeck::guide::{
     AGENT_GUIDE, SkillTarget, install_paths, installed_skill_version, skill_locations,
     skill_markdown, write_skill,
@@ -30,7 +32,7 @@ use bottledeck::patterns::{
 };
 use bottledeck::report::{
     format_bypasses_report, format_commands_report, format_diagnosis_prompt, format_diff_report,
-    format_errors_report, format_fleet_report, format_inspect_report, format_repo_report,
+    format_errors_report, format_fleet_report, format_inspect_reports, format_repo_report,
 };
 use bottledeck::tui::run_tui;
 use bottledeck::update::{CURRENT_VERSION, cached_available_update, run_self_update};
@@ -124,10 +126,11 @@ enum Commands {
         #[arg(long)]
         no_sync: bool,
     },
-    /// Drill into a finding (opp-N / h-N, an issue key, or a command template) with redacted trace samples
+    /// Drill into one or more findings (opp-N / h-N, issue keys, or command templates) with redacted trace samples
     Inspect {
-        /// opp-N / h-N from `report` (use the same time flags), an issue key from `issues`, or a command template
-        query: String,
+        /// One or more opp-N / h-N ids from `report`, issue keys from `issues`, or command templates
+        #[arg(required = true)]
+        queries: Vec<String>,
         /// Repo: `.`, a path, owner/name, repo_id, or unique substring (see `bottledeck repos`)
         #[arg(long, default_value = ".")]
         repo: String,
@@ -140,7 +143,7 @@ enum Commands {
         /// Only sessions that started strictly before this point (same formats); without --since/--window it covers all earlier history
         #[arg(long)]
         until: Option<String>,
-        /// Number of trace samples to show
+        /// Number of trace samples to show per query
         #[arg(long, default_value_t = 5)]
         samples: usize,
         #[arg(long, default_value = "md", value_parser = ["md", "json"])]
@@ -171,6 +174,9 @@ enum Commands {
         /// Only issues that still need attention (regressed / new / active / unchanged / improved)
         #[arg(long)]
         open: bool,
+        /// Maximum issues to list when no single issue is given (0 = all)
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
         #[arg(long, default_value = "md", value_parser = ["md", "json"])]
         format: String,
         /// Only sessions from one harness, e.g. to compare like with like across a fix
@@ -531,6 +537,22 @@ fn no_repo_msg(sel: &str) -> String {
     )
 }
 
+/// Open the SQLite ledger for a read-only query command.
+/// When `no_sync` is set and the ledger already exists, open it strictly read-only so sandboxed
+/// agents never fail on state-dir creation or WAL `-shm` writes.
+fn open_for_query(roots: &AdapterRoots, no_sync: bool) -> Result<rusqlite::Connection> {
+    let path = db_path();
+    if no_sync {
+        if path.exists() {
+            return open_db_readonly(&path);
+        }
+        return open_db(&path);
+    }
+    let mut conn = open_db(&path)?;
+    sync_all(&mut conn, roots, false)?;
+    Ok(conn)
+}
+
 fn print_roots(label: &str, paths: &[PathBuf]) {
     for (i, p) in paths.iter().enumerate() {
         let prefix = if i == 0 {
@@ -706,10 +728,7 @@ fn run() -> Result<ExitCode> {
             no_sync,
         }) => {
             let json = json || format == "json";
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }
@@ -762,10 +781,7 @@ fn run() -> Result<ExitCode> {
             harness,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }
@@ -838,7 +854,7 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some(Commands::Inspect {
-            query,
+            queries,
             repo,
             window,
             since,
@@ -848,10 +864,7 @@ fn run() -> Result<ExitCode> {
             harness,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }
@@ -869,8 +882,8 @@ fn run() -> Result<ExitCode> {
                 &cwd,
             )?;
             let range = with_harness(range, harness.as_deref());
-            let res = inspect_finding(&conn, &repo_id, &query, &range, samples)?;
-            println!("{}", format_inspect_report(&res, &format));
+            let res = inspect_findings(&conn, &repo_id, &queries, &range, samples)?;
+            println!("{}", format_inspect_reports(&res, &format));
             Ok(ExitCode::SUCCESS)
         }
         Some(Commands::Commands {
@@ -885,10 +898,7 @@ fn run() -> Result<ExitCode> {
             harness,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }
@@ -923,10 +933,7 @@ fn run() -> Result<ExitCode> {
             harness,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }
@@ -957,10 +964,7 @@ fn run() -> Result<ExitCode> {
             harness,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }
@@ -991,10 +995,7 @@ fn run() -> Result<ExitCode> {
             harness,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }
@@ -1027,10 +1028,7 @@ fn run() -> Result<ExitCode> {
             harness,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }
@@ -1070,10 +1068,7 @@ fn run() -> Result<ExitCode> {
             harness,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }
@@ -1120,10 +1115,7 @@ fn run() -> Result<ExitCode> {
             harness,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }
@@ -1162,10 +1154,7 @@ fn run() -> Result<ExitCode> {
             harness,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }
@@ -1197,14 +1186,12 @@ fn run() -> Result<ExitCode> {
             since,
             until,
             open,
+            limit,
             format,
             harness,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }
@@ -1228,6 +1215,7 @@ fn run() -> Result<ExitCode> {
             )?;
             let range = with_harness(range, harness.as_deref());
             let mut rep = track_issues(&conn, &repo_id, &range)?;
+            let single_issue = issue.is_some();
             if let Some(q) = issue {
                 let key = match pick_issue_key(&q, resolve_issue_ref(&conn, &repo_id, &range, &q)?)
                 {
@@ -1249,6 +1237,9 @@ fn run() -> Result<ExitCode> {
             if open {
                 rep.issues.retain(|t| t.verdict.verdict.is_open());
             }
+            if !single_issue {
+                rep.apply_limit(limit);
+            }
             println!("{}", format_issues_report(&rep, &format));
             Ok(ExitCode::SUCCESS)
         }
@@ -1262,10 +1253,15 @@ fn run() -> Result<ExitCode> {
             remove,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync && !list && remove.is_none() {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = if list && remove.is_none() {
+                open_for_query(&roots, true)?
+            } else {
+                let mut c = open_db(&db_path())?;
+                if !no_sync && remove.is_none() {
+                    sync_all(&mut c, &roots, false)?;
+                }
+                c
+            };
             let Some((repo_id, repo_name)) = resolve_repo_selector(&conn, &repo)? else {
                 eprintln!("{}", no_repo_msg(&repo));
                 return Ok(ExitCode::FAILURE);
@@ -1339,10 +1335,7 @@ fn run() -> Result<ExitCode> {
             harness,
             no_sync,
         }) => {
-            let mut conn = open_db(&db_path())?;
-            if !no_sync {
-                sync_all(&mut conn, &roots, false)?;
-            }
+            let conn = open_for_query(&roots, no_sync)?;
             if let Some(h) = &harness {
                 apply_harness_filter(&conn, h)?;
             }

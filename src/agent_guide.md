@@ -6,9 +6,10 @@ Everything is local and read-only, except `bottledeck mark`, which records fix m
 
 ## Five rules
 
-1. **Sync once, then pass `--no-sync`.** Every query command re-syncs transcripts first
-   unless given `--no-sync`. Run `bottledeck sync` once, then add `--no-sync` to every
-   query in the same task.
+1. **Sync once per task, then pass `--no-sync`.** Every query command re-syncs transcripts
+   first unless given `--no-sync`. Run `bottledeck sync` at most once (never repeat it in
+   the same session), then pass `--no-sync` on every query. `--no-sync` opens the SQLite
+   ledger strictly read-only, so it works inside read-only agent sandboxes too.
 2. **Name the repo.** `--repo` defaults to `.` (the git repo of the current directory).
    From anywhere else, list repos with `bottledeck repos --no-sync --format json` and pass
    `repo_name` (e.g. `owner/name`) or `repo_id`. Paths (`/…`, `~/…`, `./…`) also work. A
@@ -16,9 +17,11 @@ Everything is local and read-only, except `bottledeck mark`, which records fix m
    header. Worktrees roll up into their repo.
 3. **Set the scope on purpose.** The default window is 14d (30d for `issues`). See
    "Time scoping". Add `--harness` to restrict any query to one agent harness.
-4. **Read `md`, parse `json`.** Every query takes `--format md|json`. `report --repo X`
-   also takes `llm` (compact YAML brief) and `prompt` (a diagnosis bundle for a reviewing
-   agent).
+4. **Prefer `--format llm` for reading, `json` for parsing.** `report --repo X` and
+   `tool <TOOL>` accept `--format llm` (compact YAML that avoids tool-output truncation)
+   alongside `md` and `json`. `report --repo X` also accepts `prompt` (a diagnosis bundle
+   for a reviewing agent). Avoid piping `--format json` into `python3`/`jq` when `tool`
+   or `--format llm` already answers the question.
 5. **Finding ids are not stable.** `opp-N` (repo/workflow findings) and `h-N` (harness
    overhead) are ranks within one report. Pass `inspect` the same `--repo` and time flags
    as the `report` that produced the id. To follow an issue over time, use its stable key
@@ -50,10 +53,10 @@ restricts every table to that harness's sessions, and report headers show it (`3
 | Question | Command |
 | :--- | :--- |
 | Which repos have data? | `repos --format json` |
-| What costs agents most here? | `report --repo R` (`--format prompt` for a full bundle) |
-| Deep-dive on one CLI or MCP tool (time, tokens, errors, polling, pipes, sandbox) | `tool <TOOL> --repo R` (or `tool <TOOL> --all`; alias: `report --tool <TOOL>`) |
-| Show raw evidence for a finding | `inspect opp-3 --repo R <same time flags>` (also takes a command template or an issue key) |
-| Did my fix work? Is the issue still happening? | `issues --repo R` / `issues <key> --repo R` |
+| What costs agents most here? | `report --repo R --format llm` (`--format prompt` for a full bundle) |
+| Deep-dive on one CLI or MCP tool (time, tokens, errors, polling, pipes, sandbox) | `tool <TOOL> --repo R [--limit 10 --format llm]` (or `--all`; alias: `report --tool <TOOL>`) |
+| Show raw evidence for one or more findings | `inspect opp-1 opp-2 --repo R [--samples 5] <same time flags>` (batches in one analysis pass; also takes issue keys or command templates) |
+| Did my fix work? Is the issue still happening? | `issues --repo R [--open --limit 20]` / `issues <key> --repo R` (`--limit 0` for all) |
 | Record when a fix landed | `mark <key> --at <commit> --note "…" --repo R` |
 | Aggregate before/after around a change | `diff --since <commit or date> --repo R` |
 | Most expensive / slowest / truncated / failing commands | `commands --repo R --sort effective/tokens/raw/truncated/wait/runs/errors/pipes` |
@@ -73,13 +76,21 @@ package_mgr or other.
 **Find what's costing agents in a repo.**
 ```
 bottledeck sync
-bottledeck report --repo R --window 30d --no-sync
-bottledeck inspect opp-1 --repo R --window 30d --no-sync
+bottledeck report --repo R --window 30d --format llm --no-sync
+bottledeck inspect opp-1 opp-2 --repo R --window 30d --no-sync
 ```
 Then read the files and commands named in "Where to look" before proposing a fix.
 For polling and piped-output findings, `inspect` splits the matches into **Shapes**
 (e.g. short-timeout retry vs one wait per item; keeping the last line vs bounding long
 output). Fix the largest shape that has a fix; shapes marked `(-)` need none.
+
+**Audit one specific CLI or MCP tool in a single call.**
+```
+bottledeck tool mise --repo R --window 7d --format llm --no-sync
+```
+Replaces running `commands`, `errors`, `bypasses`, and `inspect` separately: ranks that
+tool's commands by time, effective tokens/truncation, errors, sandbox friction, retry
+thrash, polling/repeat patterns, pipe-stripping, `--help` tax, and harness gaps in one pass.
 
 **Check whether a fix worked (per session).**
 ```
@@ -107,8 +118,8 @@ the mix differs, rerun both sides with `--harness <name>` to compare like with l
 the top rows back to findings.
 
 **Investigate one command, tool or file.**
-`inspect "<command template>" --repo R`, `commands --repo R --sort errors`,
-`tools --repo R --sort truncated`.
+`tool <TOOL> --repo R --no-sync`, `inspect "<command template>" --repo R --no-sync`,
+`commands --repo R --sort errors --no-sync`, `tools --repo R --sort truncated --no-sync`.
 
 ## Reading the output
 

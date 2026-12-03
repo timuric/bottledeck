@@ -200,9 +200,23 @@ pub struct IssuesReport {
     pub window: String,
     pub sessions: usize,
     pub issues: Vec<IssueTrack>,
+    /// Total matched issues before `--limit` truncation (present only when truncated).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_issues: Option<usize>,
     /// Detected issues that are fleet comparisons rather than per-session events.
     pub aggregate_only: Vec<String>,
     pub markers: Vec<IssueMarker>,
+}
+
+impl IssuesReport {
+    /// Bound `issues` to at most `limit` rows (`0` means unlimited), recording `total_issues`
+    /// when truncated so callers and Markdown output know more rows exist.
+    pub fn apply_limit(&mut self, limit: usize) {
+        if limit > 0 && self.issues.len() > limit {
+            self.total_issues = Some(self.issues.len());
+            self.issues.truncate(limit);
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -1203,6 +1217,7 @@ pub fn track_issues(conn: &Connection, repo_id: &str, range: &TimeRange) -> Resu
         window: range.label.clone(),
         sessions: sessions.len(),
         issues,
+        total_issues: None,
         aggregate_only,
         markers,
     })
@@ -1343,6 +1358,13 @@ pub fn format_issues_report(rep: &IssuesReport, format: &str) -> String {
             ));
         }
         out.push('\n');
+        if let Some(total) = rep.total_issues {
+            out.push_str(&format!(
+                "_Showing top {} of {} issues (pass `--limit 0` for all, or pass one issue key for details)._\n\n",
+                rep.issues.len(),
+                total
+            ));
+        }
     }
     for t in &rep.issues {
         out.push_str(&format!("## {} `{}`\n\n", t.verdict.verdict.label(), t.key));
@@ -1571,5 +1593,58 @@ mod tests {
             parse_issue_key("state_dir_bypass:.t3/state"),
             Some(("state_dir_bypass", ".t3/state"))
         );
+    }
+
+    #[test]
+    fn apply_limit_bounds_issues_and_renders_footer() {
+        let mk_issue = |i: usize| IssueTrack {
+            key: format!("noisy_task_output:cmd-{i}"),
+            kind: "noisy_task_output".into(),
+            target: format!("cmd-{i}"),
+            scope: "repo".into(),
+            fix_target: String::new(),
+            headline: None,
+            cells: cells("●○"),
+            exposed: 2,
+            affected: 1,
+            first_seen: Some(1000),
+            last_seen: Some(2000),
+            last_seen_session: Some("s1".into()),
+            last_seen_harness: Some("codex".into()),
+            last_seen_version: None,
+            clean_streak: 1,
+            marker: None,
+            verdict: VerdictInfo {
+                verdict: Verdict::Active,
+                reason: "still firing".into(),
+                before: None,
+                after: None,
+                chance_p: None,
+                sessions_needed: None,
+            },
+            by_harness: Vec::new(),
+            by_version: Vec::new(),
+            waste_tokens: 0,
+            waste_ms: 0,
+        };
+        let mut rep = IssuesReport {
+            repo_id: "r1".into(),
+            repo_name: "acme/app".into(),
+            window: "30d".into(),
+            sessions: 5,
+            issues: (0..5).map(mk_issue).collect(),
+            total_issues: None,
+            aggregate_only: Vec::new(),
+            markers: Vec::new(),
+        };
+        rep.apply_limit(0);
+        assert_eq!(rep.issues.len(), 5);
+        assert_eq!(rep.total_issues, None);
+
+        rep.apply_limit(2);
+        assert_eq!(rep.issues.len(), 2);
+        assert_eq!(rep.total_issues, Some(5));
+        let md = format_issues_report(&rep, "md");
+        assert!(md.contains("Showing top 2 of 5 issues"));
     }
 }

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use std::fs;
 use std::path::Path;
 
@@ -343,9 +343,18 @@ pub struct LlmCallRecord {
 }
 
 pub fn open_db(path: &Path) -> Result<Connection> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create state dir {}", parent.display()))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        match fs::create_dir_all(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to create state dir {}", parent.display()));
+            }
+        }
     }
     let conn = Connection::open(path)
         .with_context(|| format!("failed to open SQLite ledger at {}", path.display()))?;
@@ -402,6 +411,66 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     for sql in migrations {
         let _ = conn.execute(sql, []);
     }
+    Ok(conn)
+}
+
+fn sqlite_immutable_ro_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
+}
+
+/// Open an existing SQLite ledger strictly read-only (no `create_dir_all`, no WAL writes, no
+/// schema migrations). Falls back to SQLite `immutable=1` URI mode when the state directory is
+/// read-only (e.g. inside an agent sandbox where creating `-shm` fails with SQLite error 8/14).
+pub fn open_db_readonly(path: &Path) -> Result<Connection> {
+    let configure = |conn: &Connection| -> rusqlite::Result<()> {
+        // Keep `main` strictly read-only via SQLITE_OPEN_READ_ONLY (do not set `query_only = ON`
+        // so `apply_harness_filter` can still create in-memory TEMP views).
+        conn.execute_batch(
+            "PRAGMA temp_store = MEMORY;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        // Probe schema read so WAL `-shm` permission failures trigger the immutable fallback now.
+        match conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| {
+            r.get::<_, i64>(0)
+        }) {
+            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(()),
+            Err(e) => Err(e),
+        }
+    };
+
+    let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if let Ok(conn) = Connection::open_with_flags(path, ro_flags)
+        && configure(&conn).is_ok()
+    {
+        return Ok(conn);
+    }
+
+    let uri = sqlite_immutable_ro_uri(path);
+    let uri_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&uri, uri_flags).with_context(|| {
+        format!(
+            "failed to open SQLite ledger read-only at {}",
+            path.display()
+        )
+    })?;
+    conn.execute_batch(
+        "PRAGMA temp_store = MEMORY;
+         PRAGMA busy_timeout = 5000;",
+    )?;
     Ok(conn)
 }
 
@@ -768,5 +837,42 @@ mod tests {
             .unwrap();
         assert_eq!(sid, "s-claude");
         assert!(apply_harness_filter(&conn, "x'; DROP TABLE sessions; --").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_db_readonly_works_on_readonly_wal_dir_with_harness_filter() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("ro-state");
+        fs::create_dir_all(&state).unwrap();
+        let db = state.join("ledger.db");
+        {
+            let conn = open_db(&db).unwrap();
+            conn.execute(
+                "INSERT INTO sessions (session_id, agent_kind, source_file) VALUES ('s1', 'codex', 'f')",
+                [],
+            )
+            .unwrap();
+            // Force a WAL checkpoint and leave DB in WAL mode before locking directory permissions.
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        // Make both file and parent directory read-only so `-shm` creation would fail without fallback.
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let res = (|| -> Result<i64> {
+            let conn = open_db_readonly(&db)?;
+            apply_harness_filter(&conn, "codex")?;
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+            Ok(n)
+        })();
+
+        // Always restore permissions so tempfile cleanup succeeds.
+        let _ = fs::set_permissions(&state, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&db, fs::Permissions::from_mode(0o644));
+
+        assert_eq!(res.unwrap(), 1);
     }
 }
